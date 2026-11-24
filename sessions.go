@@ -35,6 +35,11 @@ type Session struct {
 	Prompts    []string
 	LastReply  string
 
+	// AI index (csess -index); SummaryPrompts = len(Prompts) when summarized
+	Summary        string
+	Keywords       string
+	SummaryPrompts int
+
 	haystack string // lowercased search text
 }
 
@@ -223,7 +228,7 @@ func firstLine(s string, max int) string {
 
 func (s *Session) buildHaystack() {
 	var b strings.Builder
-	for _, x := range []string{s.Title, s.Profile, s.CWD, s.Branch, s.ID} {
+	for _, x := range []string{s.Title, s.Profile, s.CWD, s.Branch, s.ID, s.Summary, s.Keywords} {
 		b.WriteString(x)
 		b.WriteByte('\n')
 	}
@@ -239,6 +244,7 @@ type ScanOptions struct {
 	Since          time.Time
 	IncludeHidden  bool     // include noise projects (e.g. claude-mem observer)
 	HiddenProjects []string // substrings of project dir names to skip
+	Index          *Index   // parse cache; nil = always parse
 }
 
 // Scan loads sessions from every profile's projects dir, newest first.
@@ -247,11 +253,16 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 		p    Profile
 		path string
 		mod  time.Time
+		size int64
 	}
 	var jobs []job
+	seen := map[string]bool{}
+	var dirs []string
 	for _, p := range profiles {
+		dirs = append(dirs, filepath.Join(p.Dir, "projects")+string(filepath.Separator))
 		files, _ := filepath.Glob(filepath.Join(p.Dir, "projects", "*", "*.jsonl"))
 		for _, f := range files {
+			seen[f] = true
 			if !opt.IncludeHidden && hiddenProject(f, opt.HiddenProjects) {
 				continue
 			}
@@ -259,9 +270,10 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 			if err != nil || fi.ModTime().Before(opt.Since) {
 				continue
 			}
-			jobs = append(jobs, job{p, f, fi.ModTime()})
+			jobs = append(jobs, job{p, f, fi.ModTime(), fi.Size()})
 		}
 	}
+	opt.Index.prune(dirs, seen)
 
 	out := make([]*Session, len(jobs))
 	ch := make(chan int)
@@ -272,20 +284,31 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 			defer wg.Done()
 			for i := range ch {
 				j := jobs[i]
-				f, err := os.Open(j.path)
-				if err != nil {
+				s, old := opt.Index.lookup(j.path, j.size, j.mod)
+				if s == nil {
+					f, err := os.Open(j.path)
+					if err != nil {
+						continue
+					}
+					s, err = parseSession(f)
+					f.Close()
+					if err != nil {
+						continue
+					}
+					s.ID = strings.TrimSuffix(filepath.Base(j.path), ".jsonl")
+					if s.Updated.IsZero() || j.mod.After(s.Updated) {
+						s.Updated = j.mod
+					}
+					if old != nil { // keep summary; NeedsSummary flags it if prompts grew
+						s.Summary, s.Keywords, s.SummaryPrompts = old.Summary, old.Keywords, old.SummaryPrompts
+					}
+					s.Path = j.path
+					opt.Index.put(j.path, j.size, j.mod, s)
+				}
+				if len(s.Prompts) == 0 {
 					continue
 				}
-				s, err := parseSession(f)
-				f.Close()
-				if err != nil || len(s.Prompts) == 0 {
-					continue
-				}
-				s.ID = strings.TrimSuffix(filepath.Base(j.path), ".jsonl")
 				s.Profile, s.ProfileDir, s.Path = j.p.Name, j.p.Dir, j.path
-				if s.Updated.IsZero() || j.mod.After(s.Updated) {
-					s.Updated = j.mod
-				}
 				s.buildHaystack()
 				out[i] = s
 			}
