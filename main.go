@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -461,11 +460,19 @@ func resumeCmd(s *Session) (string, []string, []string) {
 	return bin, []string{"claude", "--resume", s.ID}, env
 }
 
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
 func main() {
 	days := flag.Int("days", 14, "only sessions active in the last N days (0 = all)")
 	profSpec := flag.String("profiles", "work,personal", "comma list of profiles: default, work, personal, or name=dir")
 	showAll := flag.Bool("all", false, "include hidden projects (claude-mem observer sessions)")
 	printOnly := flag.Bool("print", false, "print the resume command instead of running it")
+	openMode := flag.String("open", envOr("CSESS_OPEN", openHere), "where to resume: here (exec in this terminal), kitty-window, kitty-tab, or a sh command run with $CSESS_CMD etc. (env CSESS_OPEN)")
 	aiDelay := flag.Duration("ai-delay", 0, "also run AI search automatically after typing pauses this long, e.g. 700ms (0 = only on ctrl+s)")
 	aiModel := flag.String("ai-model", os.Getenv("CSESS_AI_MODEL"), "aichat model for ctrl+s AI search (default: aichat's configured model; env CSESS_AI_MODEL)")
 	buildIndex := flag.Bool("index", false, "summarize sessions via aichat into the index (respects -days, -profiles), then exit")
@@ -520,23 +527,13 @@ func main() {
 	if s == nil {
 		return
 	}
-	bin, argv, env := resumeCmd(s)
 	if *printOnly {
-		cfg := ""
-		if e := env[len(env)-1]; strings.HasPrefix(e, "CLAUDE_CONFIG_DIR=") {
-			cfg = e + " "
-		}
-		fmt.Printf("cd %q && %s%s %s\n", s.CWD, cfg, bin, strings.Join(argv[1:], " "))
+		bin, argv, env := resumeCmd(s)
+		fmt.Println(shellLine(s, bin, argv, env))
 		return
 	}
-	if s.CWD != "" {
-		if err := os.Chdir(s.CWD); err != nil {
-			fmt.Fprintf(os.Stderr, "csess: cannot cd to %s: %v (resume may fail)\n", s.CWD, err)
-		}
-	}
-	fmt.Printf("resuming %s session %s…\n", s.Profile, s.ID)
-	if err := syscall.Exec(bin, argv, env); err != nil {
-		fmt.Fprintln(os.Stderr, "csess: exec claude:", err)
+	if err := openSession(*openMode, s); err != nil {
+		fmt.Fprintln(os.Stderr, "csess:", err)
 		os.Exit(1)
 	}
 }

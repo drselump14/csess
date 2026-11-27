@@ -16,6 +16,8 @@ Data comes straight from the session `.jsonl` files: the AI title (or `/rename` 
     csess -profiles work,lab=~/.claude-lab
     csess -all                  # include claude-mem observer sessions
     csess -print                # print the resume command instead of running it
+    csess -open kitty-window    # resume in a new kitty OS window (also: kitty-tab)
+    csess -open 'tmux new-window "$CSESS_CMD"'   # any sh command as the opener
     csess -ai-model ollama:llama3.2   # AI search with a local model (any aichat model id)
     csess -ai-delay 700ms       # also ask AI automatically when typing pauses
     csess -index -days 0        # summarize all sessions into the index via aichat
@@ -33,6 +35,19 @@ Data comes straight from the session `.jsonl` files: the AI title (or `/rename` 
 | esc | leave AI results, then clear search, then quit |
 
 The TUI draws on stderr, so `csess -print | pbcopy` works.
+
+### Where the session opens (`-open`)
+
+| `-open` | Effect |
+| --- | --- |
+| `here` (default) | `exec claude --resume` in the current terminal, replacing csess |
+| `kitty-window` | new kitty OS window, then csess exits |
+| `kitty-tab` | new tab in the current kitty OS window |
+| anything else | run as `sh -c`, with `CSESS_CMD` (ready-to-run resume line), `CSESS_ID`, `CSESS_CWD`, `CSESS_PROFILE`, `CSESS_CONFIG_DIR` in env |
+
+kitty modes use remote control (`kitty @ launch` over `$KITTY_LISTEN_ON`, needs `allow_remote_control` + `listen_on`). Outside kitty, both fall back to `kitty --single-instance` (always a new window). `CSESS_OPEN` sets the default, so a launcher can do:
+
+    CSESS_OPEN=kitty-window csess     # e.g. from an Alfred / kitty hotkey
 
 ## Search
 
