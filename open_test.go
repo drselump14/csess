@@ -36,20 +36,38 @@ func TestKittyArgs(t *testing.T) {
 	argv := []string{"claude", "--resume", "abc"}
 	work := []string{"CLAUDE_CONFIG_DIR=/h/.claude-work"}
 
-	got := strings.Join(kittyArgs(openKittyWindow, "unix:/tmp/k-1", s, "/bin/claude", argv, work), " ")
-	want := "kitty @ --to unix:/tmp/k-1 launch --type=os-window --title=claude work --cwd=/proj --env=CLAUDE_CONFIG_DIR=/h/.claude-work /bin/claude --resume abc"
-	if got != want {
-		t.Errorf("remote window:\ngot  %s\nwant %s", got, want)
+	join := func(a []string, _ bool) string { return strings.Join(a, " ") }
+	fresh := "kitty --title=claude work --directory=/proj env -u CLAUDE_CONFIG_DIR CLAUDE_CONFIG_DIR=/h/.claude-work /bin/claude --resume abc"
+
+	// kitty-window is always a fresh kitty process, even with a socket.
+	for _, listen := range []string{"unix:/tmp/k-1", ""} {
+		args, remote := kittyArgs(openKittyWindow, listen, s, "/bin/claude", argv, work)
+		if got := strings.Join(args, " "); got != fresh || remote {
+			t.Errorf("window (listen=%q, remote=%v):\ngot  %s\nwant %s", listen, remote, got, fresh)
+		}
 	}
 
-	got = strings.Join(kittyArgs(openKittyTab, "unix:/tmp/k-1", s, "/bin/claude", argv, nil), " ")
-	if !strings.Contains(got, "--type=tab") || !strings.Contains(got, "--env=CLAUDE_CONFIG_DIR /bin/claude") {
+	got := join(kittyArgs(openKittyTab, "unix:/tmp/k-1", s, "/bin/claude", argv, work))
+	want := "kitty @ --to unix:/tmp/k-1 launch --type=tab --title=claude work --cwd=/proj --env=CLAUDE_CONFIG_DIR=/h/.claude-work /bin/claude --resume abc"
+	if got != want {
+		t.Errorf("remote tab:\ngot  %s\nwant %s", got, want)
+	}
+	got = join(kittyArgs(openKittyTab, "unix:/tmp/k-1", s, "/bin/claude", argv, nil))
+	if !strings.Contains(got, "--env=CLAUDE_CONFIG_DIR /bin/claude") {
 		t.Errorf("remote tab, default profile: %s", got)
 	}
+	if got := join(kittyArgs(openKittyTab, "", s, "/bin/claude", argv, work)); got != fresh {
+		t.Errorf("tab without socket should be fresh window: %s", got)
+	}
 
-	got = strings.Join(kittyArgs(openKittyWindow, "", s, "/bin/claude", argv, work), " ")
-	want = "kitty --single-instance --title=claude work --directory=/proj env -u CLAUDE_CONFIG_DIR CLAUDE_CONFIG_DIR=/h/.claude-work /bin/claude --resume abc"
-	if got != want {
-		t.Errorf("no remote:\ngot  %s\nwant %s", got, want)
+	// PATH is forwarded so the statusLine command finds node/jq.
+	withPath := append([]string{"PATH=/opt/homebrew/bin:/usr/bin"}, work...)
+	got = join(kittyArgs(openKittyTab, "unix:/tmp/k-1", s, "/bin/claude", argv, withPath))
+	if !strings.Contains(got, "--env=PATH=/opt/homebrew/bin:/usr/bin ") {
+		t.Errorf("remote PATH not forwarded: %s", got)
+	}
+	got = join(kittyArgs(openKittyWindow, "", s, "/bin/claude", argv, withPath))
+	if !strings.Contains(got, "env -u CLAUDE_CONFIG_DIR PATH=/opt/homebrew/bin:/usr/bin ") {
+		t.Errorf("fresh PATH not forwarded: %s", got)
 	}
 }

@@ -41,11 +41,11 @@ The TUI draws on stderr, so `csess -print | pbcopy` works.
 | `-open` | Effect |
 | --- | --- |
 | `here` (default) | `exec claude --resume` in the current terminal, replacing csess |
-| `kitty-window` | new kitty OS window, then csess exits |
+| `kitty-window` | new, separate kitty process (fresh OS window), then csess exits |
 | `kitty-tab` | new tab in the current kitty OS window |
 | anything else | run as `sh -c`, with `CSESS_CMD` (ready-to-run resume line), `CSESS_ID`, `CSESS_CWD`, `CSESS_PROFILE`, `CSESS_CONFIG_DIR` in env |
 
-kitty modes use remote control (`kitty @ launch` over `$KITTY_LISTEN_ON`, needs `allow_remote_control` + `listen_on`). Outside kitty, both fall back to `kitty --single-instance` (always a new window). `CSESS_OPEN` sets the default, so a launcher can do:
+`kitty-window` never reuses a running kitty (no `--single-instance`, no remote control), so the session can't end up inside another app's kitty instance. `kitty-tab` uses remote control (`kitty @ launch` over `$KITTY_LISTEN_ON`, needs `allow_remote_control` + `listen_on`); outside kitty it falls back to a fresh kitty window. `CSESS_OPEN` sets the default, so a launcher can do:
 
     CSESS_OPEN=kitty-window csess     # e.g. from an Alfred / kitty hotkey
 

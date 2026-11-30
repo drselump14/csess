@@ -15,15 +15,19 @@ const (
 	openKittyTab    = "kitty-tab"
 )
 
-// configDir returns the CLAUDE_CONFIG_DIR value resumeCmd set, or "" for the default profile.
-func configDir(env []string) string {
+// envValue returns the last value of key in env, or "".
+func envValue(env []string, key string) string {
+	v := ""
 	for _, e := range env {
-		if v, ok := strings.CutPrefix(e, "CLAUDE_CONFIG_DIR="); ok {
-			return v
+		if x, ok := strings.CutPrefix(e, key+"="); ok {
+			v = x
 		}
 	}
-	return ""
+	return v
 }
+
+// configDir returns the CLAUDE_CONFIG_DIR value resumeCmd set, or "" for the default profile.
+func configDir(env []string) string { return envValue(env, "CLAUDE_CONFIG_DIR") }
 
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
@@ -48,19 +52,25 @@ func shellLine(s *Session, bin string, argv, env []string) string {
 	return b.String()
 }
 
-// kittyArgs builds the kitty command line that opens the session in a new
-// kitty OS window or tab. With a remote-control socket (listen, normally
-// $KITTY_LISTEN_ON) it uses `kitty @ launch`, which can also do tabs;
-// without one it falls back to `kitty --single-instance` (always a window).
-func kittyArgs(mode, listen string, s *Session, bin string, argv, env []string) []string {
+// kittyArgs builds the kitty command line that opens the session.
+//
+// kitty-window always starts a fresh, separate kitty process (no
+// --single-instance, no remote control), so the session never lands inside
+// whatever kitty instance csess was run from (e.g. one hosting claude-top) and
+// closing either one doesn't affect the other. kitty-tab needs an existing
+// instance, so it uses `kitty @ launch --type=tab` over the remote-control
+// socket (listen, normally $KITTY_LISTEN_ON); without one it also falls back to
+// a fresh kitty process. remote reports whether the args use remote control.
+//
+// The child inherits kitty's environment, not ours, and kitty started from the
+// Dock/Alfred has launchd's bare PATH (no /opt/homebrew/bin), which breaks the
+// statusLine command (node, jq). So our PATH is passed through explicitly.
+func kittyArgs(mode, listen string, s *Session, bin string, argv, env []string) (args []string, remote bool) {
 	cfg := configDir(env)
+	path := envValue(env, "PATH")
 	title := "claude " + s.Profile
-	if listen != "" {
-		typ := "os-window"
-		if mode == openKittyTab {
-			typ = "tab"
-		}
-		args := []string{"kitty", "@", "--to", listen, "launch", "--type=" + typ, "--title=" + title}
+	if mode == openKittyTab && listen != "" {
+		args := []string{"kitty", "@", "--to", listen, "launch", "--type=tab", "--title=" + title}
 		if s.CWD != "" {
 			args = append(args, "--cwd="+s.CWD)
 		}
@@ -69,17 +79,23 @@ func kittyArgs(mode, listen string, s *Session, bin string, argv, env []string) 
 		} else {
 			args = append(args, "--env=CLAUDE_CONFIG_DIR") // bare name removes it
 		}
-		return append(append(args, bin), argv[1:]...)
+		if path != "" {
+			args = append(args, "--env=PATH="+path)
+		}
+		return append(append(args, bin), argv[1:]...), true
 	}
-	args := []string{"kitty", "--single-instance", "--title=" + title}
+	args = []string{"kitty", "--title=" + title}
 	if s.CWD != "" {
 		args = append(args, "--directory="+s.CWD)
 	}
 	args = append(args, "env", "-u", "CLAUDE_CONFIG_DIR")
+	if path != "" {
+		args = append(args, "PATH="+path)
+	}
 	if cfg != "" {
 		args = append(args, "CLAUDE_CONFIG_DIR="+cfg)
 	}
-	return append(append(args, bin), argv[1:]...)
+	return append(append(args, bin), argv[1:]...), false
 }
 
 // openSession resumes s according to mode. It only returns on error, or
@@ -100,12 +116,22 @@ func openSession(mode string, s *Session) error {
 		if err != nil {
 			kbin = "/Applications/kitty.app/Contents/MacOS/kitty"
 		}
-		args := kittyArgs(mode, os.Getenv("KITTY_LISTEN_ON"), s, bin, argv, env)
-		out, err := exec.Command(kbin, args[1:]...).CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("kitty: %v: %s", err, strings.TrimSpace(string(out)))
+		args, remote := kittyArgs(mode, os.Getenv("KITTY_LISTEN_ON"), s, bin, argv, env)
+		cmd := exec.Command(kbin, args[1:]...)
+		if remote {
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("kitty: %v: %s", err, strings.TrimSpace(string(out)))
+			}
+			return nil
 		}
-		return nil
+		// Fresh kitty process: detach it into its own session so it outlives
+		// csess and the terminal csess ran in.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("kitty: %w", err)
+		}
+		return cmd.Process.Release()
 	default:
 		return openCustom(mode, s, bin, argv, env)
 	}
