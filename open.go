@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Open modes for -open. Anything else is a shell command (see openCustom).
@@ -99,11 +100,33 @@ func kittyArgs(mode, listen string, s *Session, bin string, argv, env []string) 
 }
 
 // openSession resumes s according to mode. It only returns on error, or
-// after handing the session to another process.
-func openSession(mode string, s *Session) error {
+// after handing the session to another process. If the session is already
+// running it is focused instead. With useTmux (and tmux installed), here and
+// kitty modes run claude inside a new tmux session (see tmux.go).
+func openSession(mode string, useTmux bool, s *Session) error {
+	if st := runningSession(s.ID); st != nil {
+		return focusRunning(st, mode, s)
+	}
 	bin, argv, env := resumeCmd(s)
+	tb := ""
+	if useTmux {
+		tb = tmuxBin()
+	}
 	switch mode {
 	case "", openHere:
+		if tb != "" {
+			nested := os.Getenv("TMUX") != ""
+			args := tmuxNewArgs(tmuxSessionName(s, time.Now()), nested, s, bin, argv, env)
+			fmt.Printf("resuming %s session %s in tmux…\n", s.Profile, s.ID)
+			if nested {
+				out, err := exec.Command(tb, args[1:]...).CombinedOutput()
+				if err != nil {
+					return fmt.Errorf("tmux: %v: %s", err, strings.TrimSpace(string(out)))
+				}
+				return nil
+			}
+			return syscall.Exec(tb, args, env)
+		}
 		if s.CWD != "" {
 			if err := os.Chdir(s.CWD); err != nil {
 				fmt.Fprintf(os.Stderr, "csess: cannot cd to %s: %v (resume may fail)\n", s.CWD, err)
@@ -116,8 +139,17 @@ func openSession(mode string, s *Session) error {
 		if err != nil {
 			kbin = "/Applications/kitty.app/Contents/MacOS/kitty"
 		}
-		args, remote := kittyArgs(mode, os.Getenv("KITTY_LISTEN_ON"), s, bin, argv, env)
+		var args []string
+		var remote bool
+		if tb != "" {
+			// the new kitty window is a fresh terminal: never nested
+			targv := tmuxNewArgs(tmuxSessionName(s, time.Now()), false, s, bin, argv, env)
+			args, remote = kittyArgs(mode, os.Getenv("KITTY_LISTEN_ON"), s, tb, targv, env)
+		} else {
+			args, remote = kittyArgs(mode, os.Getenv("KITTY_LISTEN_ON"), s, bin, argv, env)
+		}
 		cmd := exec.Command(kbin, args[1:]...)
+		cmd.Env = envWithout("TMUX", "TMUX_PANE")
 		if remote {
 			out, err := cmd.CombinedOutput()
 			if err != nil {

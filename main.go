@@ -473,6 +473,7 @@ func main() {
 	showAll := flag.Bool("all", false, "include hidden projects (claude-mem observer sessions)")
 	printOnly := flag.Bool("print", false, "print the resume command instead of running it")
 	openMode := flag.String("open", envOr("CSESS_OPEN", openHere), "where to resume: here (exec in this terminal), kitty-window, kitty-tab, or a sh command run with $CSESS_CMD etc. (env CSESS_OPEN)")
+	useTmux := flag.Bool("tmux", os.Getenv("CSESS_TMUX") != "0", "resume inside a new tmux session (survives the terminal quitting); a session that is already running is focused instead either way (env CSESS_TMUX=0 disables)")
 	aiDelay := flag.Duration("ai-delay", 0, "also run AI search automatically after typing pauses this long, e.g. 700ms (0 = only on ctrl+s)")
 	aiModel := flag.String("ai-model", os.Getenv("CSESS_AI_MODEL"), "aichat model for ctrl+s AI search (default: aichat's configured model; env CSESS_AI_MODEL)")
 	buildIndex := flag.Bool("index", false, "summarize sessions via aichat into the index (respects -days, -profiles), then exit")
@@ -532,7 +533,7 @@ func main() {
 		fmt.Println(shellLine(s, bin, argv, env))
 		return
 	}
-	if err := openSession(*openMode, s); err != nil {
+	if err := openSession(*openMode, *useTmux, s); err != nil {
 		fmt.Fprintln(os.Stderr, "csess:", err)
 		os.Exit(1)
 	}
