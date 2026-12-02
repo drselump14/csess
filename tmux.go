@@ -86,24 +86,21 @@ func innerCmd(bin string, argv, env []string) []string {
 	return append(append(cmd, bin), argv[1:]...)
 }
 
-// tmuxNewArgs builds `tmux new-session ...` for s (argv[0] is "tmux").
-// Inside tmux (nested) the session is created detached and the current client
-// switches to it; otherwise the tmux client attaches in this terminal.
-func tmuxNewArgs(name string, nested bool, s *Session, bin string, argv, env []string) []string {
-	args := []string{"tmux", "new-session"}
-	if nested {
-		args = append(args, "-d")
-	}
-	args = append(args, "-s", name)
+// tmuxNewArgs builds the tmux command (argv[0] is "tmux") that runs s in a
+// new session on its own private tmux server (-L name), like tui/cwk/cpr: it
+// never touches the user's regular tmux sessions, has no status bar, and
+// C-\ detaches. The client attaches in the current terminal.
+func tmuxNewArgs(name string, s *Session, bin string, argv, env []string) []string {
+	args := []string{"tmux", "-L", name, "new-session", "-s", name}
 	if s.CWD != "" {
 		args = append(args, "-c", s.CWD)
 	}
 	args = append(args, innerCmd(bin, argv, env)...)
-	args = append(args, ";", "set-option", "-t", "="+name+":", "@claude", "1")
-	if nested {
-		args = append(args, ";", "switch-client", "-t", "="+name)
-	}
-	return args
+	t := "=" + name + ":"
+	return append(args,
+		";", "set-option", "-t", t, "@claude", "1", // `ccs kill` kills the whole session
+		";", "set-option", "-t", t, "status", "off",
+		";", "bind-key", "-n", `C-\`, "detach-client")
 }
 
 func tmuxOut(args ...string) (string, error) {

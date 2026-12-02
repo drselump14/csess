@@ -114,17 +114,10 @@ func openSession(mode string, useTmux bool, s *Session) error {
 	}
 	switch mode {
 	case "", openHere:
-		if tb != "" {
-			nested := os.Getenv("TMUX") != ""
-			args := tmuxNewArgs(tmuxSessionName(s, time.Now()), nested, s, bin, argv, env)
+		// inside tmux already: run in place, like cwk/cpr
+		if tb != "" && os.Getenv("TMUX") == "" {
+			args := tmuxNewArgs(tmuxSessionName(s, time.Now()), s, bin, argv, env)
 			fmt.Printf("resuming %s session %s in tmux…\n", s.Profile, s.ID)
-			if nested {
-				out, err := exec.Command(tb, args[1:]...).CombinedOutput()
-				if err != nil {
-					return fmt.Errorf("tmux: %v: %s", err, strings.TrimSpace(string(out)))
-				}
-				return nil
-			}
 			return syscall.Exec(tb, args, env)
 		}
 		if s.CWD != "" {
@@ -143,7 +136,7 @@ func openSession(mode string, useTmux bool, s *Session) error {
 		var remote bool
 		if tb != "" {
 			// the new kitty window is a fresh terminal: never nested
-			targv := tmuxNewArgs(tmuxSessionName(s, time.Now()), false, s, bin, argv, env)
+			targv := tmuxNewArgs(tmuxSessionName(s, time.Now()), s, bin, argv, env)
 			args, remote = kittyArgs(mode, os.Getenv("KITTY_LISTEN_ON"), s, tb, targv, env)
 		} else {
 			args, remote = kittyArgs(mode, os.Getenv("KITTY_LISTEN_ON"), s, bin, argv, env)

@@ -24,15 +24,15 @@ func TestTmuxNewArgs(t *testing.T) {
 	argv := []string{"claude", "--resume", "abc"}
 	env := []string{"PATH=/opt/homebrew/bin", "CLAUDE_CONFIG_DIR=/h/.claude-work"}
 
-	got := strings.Join(tmuxNewArgs("w-1", false, s, "/bin/claude", argv, env), " ")
-	want := "tmux new-session -s w-1 -c /proj env -u CLAUDE_CONFIG_DIR PATH=/opt/homebrew/bin CLAUDE_CONFIG_DIR=/h/.claude-work /bin/claude --resume abc ; set-option -t =w-1: @claude 1"
+	got := strings.Join(tmuxNewArgs("w-1", s, "/bin/claude", argv, env), " ")
+	want := `tmux -L w-1 new-session -s w-1 -c /proj env -u CLAUDE_CONFIG_DIR PATH=/opt/homebrew/bin CLAUDE_CONFIG_DIR=/h/.claude-work /bin/claude --resume abc` +
+		` ; set-option -t =w-1: @claude 1 ; set-option -t =w-1: status off ; bind-key -n C-\ detach-client`
 	if got != want {
-		t.Errorf("attach:\ngot  %s\nwant %s", got, want)
+		t.Errorf("got  %s\nwant %s", got, want)
 	}
-	got = strings.Join(tmuxNewArgs("w-1", true, &Session{ID: "abc"}, "/bin/claude", argv, nil), " ")
-	want = "tmux new-session -d -s w-1 env -u CLAUDE_CONFIG_DIR /bin/claude --resume abc ; set-option -t =w-1: @claude 1 ; switch-client -t =w-1"
-	if got != want {
-		t.Errorf("nested:\ngot  %s\nwant %s", got, want)
+	got = strings.Join(tmuxNewArgs("w-1", &Session{ID: "abc"}, "/bin/claude", argv, nil), " ")
+	if !strings.HasPrefix(got, "tmux -L w-1 new-session -s w-1 env -u CLAUDE_CONFIG_DIR /bin/claude --resume abc ;") {
+		t.Errorf("no cwd, default profile: %s", got)
 	}
 }
 
