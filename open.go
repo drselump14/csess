@@ -55,10 +55,16 @@ func shellLine(s *Session, bin string, argv, env []string) string {
 
 // kittyArgs builds the kitty command line that opens the session.
 //
-// kitty-window always starts a fresh, separate kitty process (no
-// --single-instance, no remote control), so the session never lands inside
-// whatever kitty instance csess was run from (e.g. one hosting claude-top) and
-// closing either one doesn't affect the other. kitty-tab needs an existing
+// kitty-window uses --single-instance with its own --instance-group=csess (no
+// remote control), so repeated resumes share one kitty process/Dock icon
+// instead of piling up a new one per resume, while --instance-group still
+// keeps it out of whatever kitty instance csess was run from (e.g. one
+// hosting claude-top): that instance is a different group (or none), so this
+// never lands there as a tab. Closing one csess window still doesn't close
+// the others — they're independent OS windows within the shared process —
+// but if that shared process itself dies, all csess windows go with it; that
+// first-window-crashes-all-die risk is the tradeoff for one Dock icon.
+// kitty-tab needs an existing
 // instance, so it uses `kitty @ launch --type=tab` over the remote-control
 // socket (listen, normally $KITTY_LISTEN_ON); without one it also falls back to
 // a fresh kitty process. remote reports whether the args use remote control.
@@ -85,7 +91,7 @@ func kittyArgs(mode, listen string, s *Session, bin string, argv, env []string) 
 		}
 		return append(append(args, bin), argv[1:]...), true
 	}
-	args = []string{"kitty", "--title=" + title}
+	args = []string{"kitty", "--single-instance", "--instance-group=csess", "--title=" + title}
 	if s.CWD != "" {
 		args = append(args, "--directory="+s.CWD)
 	}
