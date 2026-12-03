@@ -72,12 +72,14 @@ func shellLine(s *Session, bin string, argv, env []string) string {
 // The child inherits kitty's environment, not ours, and kitty started from the
 // Dock/Alfred has launchd's bare PATH (no /opt/homebrew/bin), which breaks the
 // statusLine command (node, jq). So our PATH is passed through explicitly.
+//
+// No --title: it pins the OS window title, so renaming the tab/window later
+// never reaches macOS (window switchers keep showing the old name).
 func kittyArgs(mode, listen string, s *Session, bin string, argv, env []string) (args []string, remote bool) {
 	cfg := configDir(env)
 	path := envValue(env, "PATH")
-	title := "claude " + s.Profile
 	if mode == openKittyTab && listen != "" {
-		args := []string{"kitty", "@", "--to", listen, "launch", "--type=tab", "--title=" + title}
+		args := []string{"kitty", "@", "--to", listen, "launch", "--type=tab"}
 		if s.CWD != "" {
 			args = append(args, "--cwd="+s.CWD)
 		}
@@ -91,7 +93,7 @@ func kittyArgs(mode, listen string, s *Session, bin string, argv, env []string) 
 		}
 		return append(append(args, bin), argv[1:]...), true
 	}
-	args = []string{"kitty", "--single-instance", "--instance-group=csess", "--title=" + title}
+	args = []string{"kitty", "--single-instance", "--instance-group=csess"}
 	if s.CWD != "" {
 		args = append(args, "--directory="+s.CWD)
 	}

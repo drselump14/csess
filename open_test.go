@@ -37,7 +37,7 @@ func TestKittyArgs(t *testing.T) {
 	work := []string{"CLAUDE_CONFIG_DIR=/h/.claude-work"}
 
 	join := func(a []string, _ bool) string { return strings.Join(a, " ") }
-	fresh := "kitty --title=claude work --directory=/proj env -u CLAUDE_CONFIG_DIR CLAUDE_CONFIG_DIR=/h/.claude-work /bin/claude --resume abc"
+	fresh := "kitty --single-instance --instance-group=csess --directory=/proj env -u CLAUDE_CONFIG_DIR CLAUDE_CONFIG_DIR=/h/.claude-work /bin/claude --resume abc"
 
 	// kitty-window is always a fresh kitty process, even with a socket.
 	for _, listen := range []string{"unix:/tmp/k-1", ""} {
@@ -48,7 +48,7 @@ func TestKittyArgs(t *testing.T) {
 	}
 
 	got := join(kittyArgs(openKittyTab, "unix:/tmp/k-1", s, "/bin/claude", argv, work))
-	want := "kitty @ --to unix:/tmp/k-1 launch --type=tab --title=claude work --cwd=/proj --env=CLAUDE_CONFIG_DIR=/h/.claude-work /bin/claude --resume abc"
+	want := "kitty @ --to unix:/tmp/k-1 launch --type=tab --cwd=/proj --env=CLAUDE_CONFIG_DIR=/h/.claude-work /bin/claude --resume abc"
 	if got != want {
 		t.Errorf("remote tab:\ngot  %s\nwant %s", got, want)
 	}
