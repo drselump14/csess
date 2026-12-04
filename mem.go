@@ -2,11 +2,13 @@ package main
 
 import (
 	"database/sql"
+	"encoding/gob"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -97,20 +99,43 @@ const memChunk = 500 // ids per IN (...) query, below SQLite's variable limit
 // many got some. A missing db returns (0, nil); a db whose schema changed
 // returns an error and leaves sessions untouched.
 func LoadMem(path string, ss []*Session) (int, error) {
-	if _, err := os.Stat(path); err != nil {
-		return 0, nil
-	}
-	db, err := sql.Open("sqlite", "file:"+(&url.URL{Path: path}).EscapedPath()+"?mode=ro&_pragma=busy_timeout(2000)")
+	ms, err := ReadMem(path, ss)
 	if err != nil {
 		return 0, err
 	}
+	return attachMem(ss, ms), nil
+}
+
+// attachMem sets each session's mem from ms (by session id), returning how
+// many have some.
+func attachMem(ss []*Session, ms map[string]*Mem) int {
+	n := 0
+	for _, s := range ss {
+		s.mem = ms[s.ID]
+		if s.mem != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// ReadMem reads claude-mem data for ss, keyed by session id, without
+// touching ss (safe to run beside the UI). A missing db returns (nil, nil).
+func ReadMem(path string, ss []*Session) (map[string]*Mem, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, nil
+	}
+	db, err := sql.Open("sqlite", "file:"+(&url.URL{Path: path}).EscapedPath()+"?mode=ro&_pragma=busy_timeout(2000)")
+	if err != nil {
+		return nil, err
+	}
 	defer db.Close()
 
-	byID := map[string]*Session{}
+	seen := map[string]bool{}
 	var ids []string
 	for _, s := range ss {
-		if _, dup := byID[s.ID]; !dup {
-			byID[s.ID] = s
+		if !seen[s.ID] {
+			seen[s.ID] = true
 			ids = append(ids, s.ID)
 		}
 	}
@@ -131,7 +156,7 @@ func LoadMem(path string, ss []*Session) (int, error) {
 		return nil
 	})
 	if err != nil {
-		return 0, fmt.Errorf("claude-mem sessions: %w", err)
+		return nil, fmt.Errorf("claude-mem sessions: %w", err)
 	}
 
 	ns := func(v sql.NullString) string { return v.String }
@@ -147,7 +172,7 @@ func LoadMem(path string, ss []*Session) (int, error) {
 		return nil
 	})
 	if err != nil {
-		return 0, fmt.Errorf("claude-mem summaries: %w", err)
+		return nil, fmt.Errorf("claude-mem summaries: %w", err)
 	}
 
 	err = inChunks(db, memIDs, `SELECT memory_session_id, type, title, subtitle, facts
@@ -162,24 +187,72 @@ func LoadMem(path string, ss []*Session) (int, error) {
 		return nil
 	})
 	if err != nil {
-		return 0, fmt.Errorf("claude-mem observations: %w", err)
+		return nil, fmt.Errorf("claude-mem observations: %w", err)
 	}
 
-	n := 0
-	for mid, m := range mems {
+	out := map[string]*Mem{}
+	for _, mid := range memIDs { // in query order, so merges are stable
+		m := mems[mid]
 		if len(m.Summaries) == 0 && len(m.Obs) == 0 {
 			continue
 		}
-		s := byID[owner[mid]]
-		if s.mem == nil {
-			n++
-			s.mem = m
+		cid := owner[mid]
+		if have := out[cid]; have == nil {
+			out[cid] = m
 		} else { // several memory sessions for one transcript: merge
-			s.mem.Summaries = append(s.mem.Summaries, m.Summaries...)
-			s.mem.Obs = append(s.mem.Obs, m.Obs...)
+			have.Summaries = append(have.Summaries, m.Summaries...)
+			have.Obs = append(have.Obs, m.Obs...)
 		}
 	}
-	return n, nil
+	return out, nil
+}
+
+func defaultMemCachePath() string { return filepath.Join(filepath.Dir(defaultIndexPath()), "mem.gob") }
+
+// loadMemCache reads the claude-mem data saved by the last run, so the list
+// shows headlines at once while the db (slow when cold: ~250ms) is re-read.
+func loadMemCache(path string) map[string]*Mem {
+	var ms map[string]*Mem
+	if f, err := os.Open(path); err == nil {
+		gob.NewDecoder(f).Decode(&ms) // bad or old file: no cache
+		f.Close()
+	}
+	return ms
+}
+
+// saveMemCache merges ms into the cache at path (keeping sessions outside
+// this run's -days/-profiles window), writing only if something changed.
+func saveMemCache(path string, ms map[string]*Mem) error {
+	old := loadMemCache(path)
+	if old == nil {
+		old = map[string]*Mem{}
+	}
+	changed := false
+	for id, m := range ms {
+		if !reflect.DeepEqual(old[id], m) {
+			old[id], changed = m, true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	err = gob.NewEncoder(f).Encode(old)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // parseFacts reads claude-mem's facts column: a JSON array of strings, or plain text.

@@ -92,10 +92,11 @@ func TestScanAndMatch(t *testing.T) {
 	if byID["s1"].Profile != "work" || byID["s2"].Profile != "personal" {
 		t.Errorf("profiles wrong: %+v", byID)
 	}
-	if !byID["s1"].Matches("SEARCH tui") || byID["s1"].Matches("kyoto") {
-		t.Error("s1 match wrong")
+	e := NewEngine(ss)
+	if got := e.Search("SEARCH tui", time.Now()); len(got) == 0 || got[0] != byID["s1"] {
+		t.Error("s1 should rank first for its prompt terms")
 	}
-	if !byID["s2"].Matches("personal kyoto") {
+	if got := e.Search("personal kyoto", time.Now()); len(got) == 0 || got[0] != byID["s2"] {
 		t.Error("s2 should match profile + prompt terms")
 	}
 }

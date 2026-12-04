@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -36,6 +37,7 @@ var (
 	sMuted    = lipgloss.NewStyle().Foreground(cMuted)
 	sHeading  = lipgloss.NewStyle().Bold(true).Foreground(cAccent)
 	sBar      = lipgloss.NewStyle().Foreground(cAccent)
+	sHit      = lipgloss.NewStyle().Bold(true).Underline(true).Foreground(lipgloss.AdaptiveColor{Light: "#9A5B00", Dark: "#FFD27A"})
 	sErr      = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#B00020", Dark: "#FF8A80"})
 )
 
@@ -66,10 +68,17 @@ type model struct {
 
 	sem       *Semantic         // local meaning search; nil = keywords only
 	byMeaning map[*Session]bool // shown sessions found only by meaning (≈)
+	explain   *Explainer        // why shown sessions match the query; nil = no query
 	note      string            // one-line message in the header
+
+	// background loading (Init): claude-mem db, then embeddings
+	memPath, memCache string
+	loadSem           func([]*Session) (*Semantic, error) // nil = meaning search off
+	loadStart         time.Time
+	loadLog           string // CSESS_TRACE timings
 }
 
-func newModel(all []*Session, profiles []Profile, sem *Semantic) model {
+func newModel(all []*Session, profiles []Profile, engine *Engine, sem *Semantic) model {
 	ti := textinput.New()
 	ti.Placeholder = "search titles, prompts, dirs…"
 	ti.Prompt = "❯ "
@@ -79,7 +88,7 @@ func newModel(all []*Session, profiles []Profile, sem *Semantic) model {
 	for _, p := range profiles {
 		pf = append(pf, p.Name)
 	}
-	m := model{all: all, profiles: pf, input: ti, engine: NewEngine(all), sem: sem}
+	m := model{all: all, profiles: pf, input: ti, engine: engine, sem: sem, loadStart: time.Now()}
 	m.refilter()
 	return m
 }
@@ -90,6 +99,7 @@ func (m *model) refilter() {
 	m.shown = m.shown[:0]
 	src, byMeaning := m.engine.Hybrid(q, time.Now(), m.sem)
 	m.byMeaning = byMeaning
+	m.explain = m.engine.Explainer(q)
 	for _, s := range src {
 		if want == "" || s.Profile == want {
 			m.shown = append(m.shown, s)
@@ -102,10 +112,12 @@ func (m *model) refilter() {
 	m.syncPreview()
 }
 
+const rowLines = 4 // title, why/what, meta, gap
+
 func (m model) listWidth() int  { return max(34, m.w*2/5) }
 func (m model) bodyHeight() int { return max(1, m.h-3) }
 func (m model) visibleRows() int {
-	return max(1, m.bodyHeight()/3)
+	return max(1, m.bodyHeight()/rowLines)
 }
 
 func (m *model) clampOffset() {
@@ -131,19 +143,92 @@ func (m *model) syncPreview() {
 		return
 	}
 	s := m.shown[m.cursor]
-	key := s.Profile + s.ID
+	key := s.Profile + s.ID + "\x00" + m.input.Value()
 	if key == m.previewd {
 		return
 	}
 	m.previewd = key
-	m.vp.SetContent(renderPreview(s, m.vp.Width))
+	m.vp.SetContent(m.renderPreview(s, m.vp.Width))
 	m.vp.GotoTop()
 }
 
-func (m model) Init() tea.Cmd { return textinput.Blink }
+type memMsg struct {
+	ms  map[string]*Mem
+	err error
+}
+
+type semMsg struct {
+	sem *Semantic
+	err error
+}
+
+func (m model) Init() tea.Cmd { return tea.Batch(textinput.Blink, m.readMem()) }
+
+// readMem re-reads the claude-mem db off the UI goroutine (it only reads
+// session ids) and refreshes the cache file.
+func (m model) readMem() tea.Cmd {
+	if m.memPath == "" {
+		return func() tea.Msg { return memMsg{} }
+	}
+	ss, path, cache := m.all, m.memPath, m.memCache
+	return func() tea.Msg {
+		ms, err := ReadMem(path, ss)
+		if err == nil && ms != nil && cache != "" {
+			saveMemCache(cache, ms)
+		}
+		return memMsg{ms, err}
+	}
+}
+
+// loadSemantic embeds sessions off the UI goroutine. It starts after the
+// claude-mem refresh is applied, so nothing writes the sessions meanwhile.
+func (m model) loadSemantic() tea.Cmd {
+	if m.loadSem == nil {
+		return nil
+	}
+	load, ss := m.loadSem, m.all
+	return func() tea.Msg {
+		sem, err := load(ss)
+		return semMsg{sem, err}
+	}
+}
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case memMsg:
+		m.loadLog += fmt.Sprintf("csess: claude-mem db %6.1fms after start", float64(time.Since(m.loadStart).Microseconds())/1000)
+		switch {
+		case msg.err != nil:
+			m.note = "claude-mem ignored: " + msg.err.Error()
+		case msg.ms != nil:
+			changed := false
+			for _, s := range m.all {
+				if !reflect.DeepEqual(s.mem, msg.ms[s.ID]) {
+					changed = true
+					break
+				}
+			}
+			if changed {
+				attachMem(m.all, msg.ms)
+				m.engine = NewEngine(m.all)
+				m.previewd = ""
+				m.refilter()
+			}
+			m.loadLog += fmt.Sprintf(" (changed: %v)", changed)
+		}
+		return m, m.loadSemantic()
+	case semMsg:
+		m.loadLog += fmt.Sprintf("\ncsess: embeddings   %6.1fms after start", float64(time.Since(m.loadStart).Microseconds())/1000)
+		if msg.err != nil {
+			m.note = "meaning search off: " + msg.err.Error()
+		}
+		if msg.sem != nil {
+			m.sem = msg.sem
+			if m.input.Value() != "" {
+				m.refilter()
+			}
+		}
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
 		m.vp.Width = max(10, m.w-m.listWidth()-3)
@@ -276,26 +361,50 @@ func (m model) renderRow(s *Session, sel bool, w int) []string {
 		bar = sBar.Render("▌ ")
 		ts = sSelTitle
 	}
-	title := ts.Render(ansi.Truncate(s.Title, w-3, "…"))
+	title := ts.Render(ansi.Truncate(s.Headline(), w-3, "…"))
 	mark := ""
 	if s.mem != nil {
 		mark = sSelTitle.Render(" ◆")
 	}
-	if m.byMeaning[s] {
-		mark += sSelTitle.Render(" ≈")
-	}
 	meta := profileStyle(s.Profile).Render(s.Profile) + mark + sMuted.Render(" · "+relTime(s.Updated)+" · "+shortPath(s.CWD))
 	return []string{
 		bar + title,
+		bar + m.whyLine(s, w-3),
 		bar + ansi.Truncate(meta, w-3, "…"),
 		"",
 	}
 }
 
-func renderPreview(s *Session, w int) string {
+// whyLine is the row's second line: with a query, where it matched (or that
+// it matched by meaning); without one, the latest activity.
+func (m model) whyLine(s *Session, w int) string {
+	if hs := m.explain.Hits(s); len(hs) > 0 {
+		label := sMuted.Render(hs[0].Field + ": ")
+		return label + snippet(hs[0], w-lipgloss.Width(label), sHit, sMuted)
+	}
+	if m.byMeaning[s] {
+		label := sSelTitle.Render("≈ meaning")
+		if a := s.Activity(); a != "" {
+			return ansi.Truncate(label+sMuted.Render(" · "+a), w, "…")
+		}
+		return label
+	}
+	if a := s.Activity(); a != "" {
+		return sMuted.Render(ansi.Truncate("↳ "+oneLine(a), w, "…"))
+	}
+	return ""
+}
+
+func (m model) renderPreview(s *Session, w int) string {
 	wrap := lipgloss.NewStyle().Width(w)
 	var b strings.Builder
-	b.WriteString(wrap.Render(sSelTitle.Render(s.Title)) + "\n")
+	b.WriteString(wrap.Render(sSelTitle.Render(s.Headline())) + "\n")
+	if s.Headline() != s.Title {
+		b.WriteString(wrap.Render(sMuted.Render("started as: ")+s.Title) + "\n")
+	}
+	if a := s.Activity(); a != "" {
+		b.WriteString(wrap.Render(sMuted.Render("latest:     ")+clip(oneLine(a), 200)) + "\n")
+	}
 	b.WriteString(profileStyle(s.Profile).Render(s.Profile) + sMuted.Render(" · "+s.ID) + "\n")
 	kv := func(k, v string) {
 		if v != "" {
@@ -307,6 +416,17 @@ func renderPreview(s *Session, w int) string {
 	kv("started", s.Started.Local().Format("2006-01-02 15:04"))
 	kv("updated", s.Updated.Local().Format("2006-01-02 15:04")+"  ("+relTime(s.Updated)+")")
 	kv("prompts", fmt.Sprint(len(s.Prompts)))
+
+	if hs := m.explain.Hits(s); len(hs) > 0 {
+		got, total := m.explain.Terms(hs)
+		b.WriteString("\n" + sHeading.Render("Why it matched") + sMuted.Render(fmt.Sprintf("  %d/%d words · %d places", got, total, len(hs))) + "\n")
+		for _, h := range hs[:min(len(hs), 8)] {
+			label := sMuted.Render(fmt.Sprintf("%-13s ", h.Field))
+			b.WriteString(label + snippet(h, max(10, w-lipgloss.Width(label)), sHit, lipgloss.NewStyle()) + "\n")
+		}
+	} else if m.byMeaning[s] {
+		b.WriteString("\n" + sHeading.Render("Why it matched") + sMuted.Render("  no shared words: close in meaning to the query ("+m.sem.label()+")") + "\n")
+	}
 
 	if s.mem != nil {
 		l := s.mem.Latest()
@@ -421,6 +541,21 @@ func sessionCmd(s *Session, fresh bool) (string, []string, []string) {
 	return bin, argv, env
 }
 
+// newTracer returns a func printing time since the last call, when
+// CSESS_TRACE is set (CSESS_TRACE=exit also quits before the TUI).
+func newTracer() func(string) {
+	if os.Getenv("CSESS_TRACE") == "" {
+		return func(string) {}
+	}
+	t0 := time.Now()
+	last := t0
+	return func(phase string) {
+		now := time.Now()
+		fmt.Fprintf(os.Stderr, "csess: %-11s %6.1fms  (total %.1fms)\n", phase, float64(now.Sub(last).Microseconds())/1000, float64(now.Sub(t0).Microseconds())/1000)
+		last = now
+	}
+}
+
 func envOr(k, def string) string {
 	if v := os.Getenv(k); v != "" {
 		return v
@@ -443,6 +578,7 @@ func main() {
 	memPath := flag.String("mem", defaultMemPath(), "claude-mem db to read summaries/observations from (\"\" = off; env CSESS_MEM_DB)")
 	noCache := flag.Bool("no-cache", false, "ignore and don't write the index at "+shortPath(defaultIndexPath()))
 	flag.Parse()
+	trace := newTracer()
 
 	if *fetchModel {
 		if err := fetchModelCmd(ownModelDir()); err != nil {
@@ -475,45 +611,69 @@ func main() {
 	if *days > 0 {
 		opt.Since = time.Now().Add(-time.Duration(*days) * 24 * time.Hour)
 	}
+	trace("load index")
 	sessions := Scan(profiles, opt)
+	trace("scan")
 	if err := ix.Save(); err != nil {
 		fmt.Fprintln(os.Stderr, "csess: save index:", err)
 	}
-	if *memPath != "" {
-		if _, err := LoadMem(*memPath, sessions); err != nil {
-			fmt.Fprintln(os.Stderr, "csess: claude-mem (ignored):", err)
-		}
-	}
+	trace("save index")
 	if len(sessions) == 0 {
 		fmt.Fprintln(os.Stderr, "csess: no sessions found")
 		os.Exit(1)
 	}
-
-	var sem *Semantic
-	if *semOn {
-		vecPath := defaultVecPath()
-		if *noCache {
-			vecPath = ""
-		}
-		if sem, err = LoadSemantic(*embeddSock, *modelDir, vecPath, sessions); err != nil {
-			fmt.Fprintln(os.Stderr, "csess: embedding model (meaning search off):", err)
-		}
-		defer sem.Close()
+	vecPath, memCache := defaultVecPath(), defaultMemCachePath()
+	if *noCache {
+		vecPath, memCache = "", ""
 	}
+	loadSem := func(ss []*Session) (*Semantic, error) {
+		return LoadSemantic(*embeddSock, *modelDir, vecPath, ss)
+	}
+	if !*semOn {
+		loadSem = nil
+	}
+
 	if *indexOnly {
+		if *memPath != "" {
+			if _, err := LoadMem(*memPath, sessions); err != nil {
+				fmt.Fprintln(os.Stderr, "csess: claude-mem (ignored):", err)
+			}
+		}
+		sem, err := loadSem(sessions)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "csess: embedding model:", err)
+		}
 		if sem == nil {
 			fmt.Fprintln(os.Stderr, "csess: no embedder (embedd not running and no model; see -fetch-model)")
 			os.Exit(1)
 		}
+		defer sem.Close()
 		fmt.Printf("csess: %d sessions, %d embedded now, %d from cache · %s (%s)\n",
 			len(sessions), sem.fresh, len(sessions)-sem.fresh, sem.label(), sem.backend)
 		return
 	}
 
-	res, err := tea.NewProgram(newModel(sessions, profiles, sem), tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithOutput(os.Stderr)).Run()
+	// The TUI starts from caches; the claude-mem db (slow when cold) and the
+	// embeddings load behind it, see model.Init.
+	if *memPath != "" && memCache != "" {
+		attachMem(sessions, loadMemCache(memCache))
+	}
+	trace("mem cache")
+	mdl := newModel(sessions, profiles, NewEngine(sessions), nil)
+	mdl.memPath, mdl.memCache, mdl.loadSem = *memPath, memCache, loadSem
+
+	trace("engine")
+	if os.Getenv("CSESS_TRACE") == "exit" {
+		return
+	}
+	res, err := tea.NewProgram(mdl, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithOutput(os.Stderr)).Run()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "csess:", err)
 		os.Exit(1)
+	}
+	res.(model).sem.Close()
+	if os.Getenv("CSESS_TRACE") != "" {
+		fmt.Fprintln(os.Stderr, res.(model).loadLog)
 	}
 	s, fresh := res.(model).chosen, res.(model).fresh
 	if s == nil {

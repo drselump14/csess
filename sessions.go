@@ -27,7 +27,8 @@ type Session struct {
 	Profile    string
 	ProfileDir string
 	Path       string
-	Title      string
+	Title      string // /rename title, else Claude's ai-title (from the opening prompts), else first prompt
+	Named      bool   // Title was set by the user with /rename
 	CWD        string
 	Branch     string
 	Started    time.Time
@@ -35,8 +36,7 @@ type Session struct {
 	Prompts    []string
 	LastReply  string
 
-	haystack string // lowercased search text
-	mem      *Mem   // claude-mem data (LoadMem); unexported so the gob cache skips it
+	mem *Mem // claude-mem data (LoadMem); unexported so the gob cache skips it
 }
 
 type rawLine struct {
@@ -199,7 +199,7 @@ func parseSession(r io.Reader) (*Session, error) {
 	}
 	switch {
 	case customTitle != "":
-		s.Title = customTitle
+		s.Title, s.Named = customTitle, true
 	case aiTitle != "":
 		s.Title = aiTitle
 	case summary != "":
@@ -222,19 +222,6 @@ func firstLine(s string, max int) string {
 	return s
 }
 
-func (s *Session) buildHaystack() {
-	var b strings.Builder
-	for _, x := range []string{s.Title, s.Profile, s.CWD, s.Branch, s.ID} {
-		b.WriteString(x)
-		b.WriteByte('\n')
-	}
-	for _, p := range s.Prompts {
-		b.WriteString(p)
-		b.WriteByte('\n')
-	}
-	s.haystack = strings.ToLower(b.String())
-}
-
 // ScanOptions controls which session files are loaded.
 type ScanOptions struct {
 	Since          time.Time
@@ -248,8 +235,6 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 	type job struct {
 		p    Profile
 		path string
-		mod  time.Time
-		size int64
 	}
 	var jobs []job
 	seen := map[string]bool{}
@@ -262,11 +247,7 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 			if !opt.IncludeHidden && hiddenProject(f, opt.HiddenProjects) {
 				continue
 			}
-			fi, err := os.Stat(f)
-			if err != nil || fi.ModTime().Before(opt.Since) {
-				continue
-			}
-			jobs = append(jobs, job{p, f, fi.ModTime(), fi.Size()})
+			jobs = append(jobs, job{p, f}) // stat in the workers: thousands of files
 		}
 	}
 	opt.Index.prune(dirs, seen)
@@ -280,7 +261,12 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 			defer wg.Done()
 			for i := range ch {
 				j := jobs[i]
-				s := opt.Index.lookup(j.path, j.size, j.mod)
+				fi, err := os.Stat(j.path)
+				if err != nil || fi.ModTime().Before(opt.Since) {
+					continue
+				}
+				mod, size := fi.ModTime(), fi.Size()
+				s := opt.Index.lookup(j.path, size, mod)
 				if s == nil {
 					f, err := os.Open(j.path)
 					if err != nil {
@@ -292,17 +278,16 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 						continue
 					}
 					s.ID = strings.TrimSuffix(filepath.Base(j.path), ".jsonl")
-					if s.Updated.IsZero() || j.mod.After(s.Updated) {
-						s.Updated = j.mod
+					if s.Updated.IsZero() || mod.After(s.Updated) {
+						s.Updated = mod
 					}
 					s.Path = j.path
-					opt.Index.put(j.path, j.size, j.mod, s)
+					opt.Index.put(j.path, size, mod, s)
 				}
 				if len(s.Prompts) == 0 {
 					continue
 				}
 				s.Profile, s.ProfileDir, s.Path = j.p.Name, j.p.Dir, j.path
-				s.buildHaystack()
 				out[i] = s
 			}
 		}()
@@ -331,14 +316,4 @@ func hiddenProject(path string, hidden []string) bool {
 		}
 	}
 	return false
-}
-
-// Matches reports whether every whitespace-separated term occurs in the session.
-func (s *Session) Matches(query string) bool {
-	for _, t := range strings.Fields(strings.ToLower(query)) {
-		if !strings.Contains(s.haystack, t) {
-			return false
-		}
-	}
-	return true
 }

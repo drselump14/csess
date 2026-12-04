@@ -1,0 +1,194 @@
+package main
+
+import (
+	"fmt"
+	"math/bits"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+)
+
+// Headline is what the session is about now. Claude's ai-title is written
+// from the opening prompts, so a long or /clear-reused session drifts away
+// from it; claude-mem's latest request tracks the current work instead. A
+// /rename title always wins.
+func (s *Session) Headline() string {
+	if !s.Named && s.mem != nil {
+		if h := headline(s.mem.Latest().Request); h != "" {
+			return h
+		}
+	}
+	return s.Title
+}
+
+// Activity is one line on the latest work: claude-mem's newest observation,
+// else the last prompt with some substance ("yes", "ok fix it" are skipped).
+func (s *Session) Activity() string {
+	if s.mem != nil && len(s.mem.Obs) > 0 {
+		return s.mem.Obs[len(s.mem.Obs)-1].Title
+	}
+	for i := len(s.Prompts) - 1; i > 0; i-- { // [0] is what the title came from
+		p := oneLine(s.Prompts[i])
+		if !strings.HasPrefix(p, "/") && (len(strings.Fields(p)) >= 4 || utf8.RuneCountInString(p) >= 15 && len(tokenize(p)) >= 6) {
+			return p
+		}
+	}
+	return ""
+}
+
+// headline turns a claude-mem request sentence into a title: its first
+// clause, when that is long enough to say something.
+func headline(req string) string {
+	r := oneLine(req)
+	cut := len(r)
+	for _, sep := range []string{". ", ": ", "; ", " — ", "。"} {
+		if i := strings.Index(r, sep); i >= 12 && i < cut {
+			cut = i
+		}
+	}
+	return clip(strings.TrimRight(r[:cut], ".。"), 100)
+}
+
+// Hit is one place in a session where query terms occur.
+type Hit struct {
+	Field string   // "title", "prompt 3", "summary", "obs", ...
+	Text  string   // field text, whitespace collapsed
+	Spans [][2]int // rune ranges of the matched tokens
+	terms uint64   // which query terms matched (bit per term)
+	score float64
+}
+
+// Explainer finds why sessions match one query, caching per session.
+type Explainer struct {
+	exp   []map[string]float64 // per query term: indexed token → factor
+	cache map[*Session][]Hit
+}
+
+// Explainer for query (nil when it has no search terms).
+func (e *Engine) Explainer(query string) *Explainer {
+	terms, _, _ := parseQuery(query, time.Now())
+	if len(terms) == 0 {
+		return nil
+	}
+	if len(terms) > 64 {
+		terms = terms[:64]
+	}
+	x := &Explainer{cache: map[*Session][]Hit{}}
+	for _, t := range terms {
+		x.exp = append(x.exp, e.expand(t))
+	}
+	return x
+}
+
+// Terms reports how many of the query's terms the hits cover.
+func (x *Explainer) Terms(hs []Hit) (matched, total int) {
+	var all uint64
+	for _, h := range hs {
+		all |= h.terms
+	}
+	return bits.OnesCount64(all), len(x.exp)
+}
+
+// Hits returns where s matches, best first: fields matching more query
+// terms, then heavier fields (as weighted in the index).
+func (x *Explainer) Hits(s *Session) []Hit {
+	if x == nil {
+		return nil
+	}
+	if hs, ok := x.cache[s]; ok {
+		return hs
+	}
+	var hs []Hit
+	add := func(field, text string, w float64) {
+		text = oneLine(text)
+		if text == "" {
+			return
+		}
+		h := Hit{Field: field, Text: text}
+		for _, tk := range tokenSpans(text) {
+			for qi, ex := range x.exp {
+				if f, ok := ex[tk.t]; ok {
+					h.Spans = append(h.Spans, [2]int{tk.a, tk.b})
+					if h.terms&(1<<qi) == 0 {
+						h.score += f
+					}
+					h.terms |= 1 << qi
+				}
+			}
+		}
+		if h.terms != 0 {
+			h.score = float64(bits.OnesCount64(h.terms))*10 + h.score + w
+			hs = append(hs, h)
+		}
+	}
+	add("title", s.Title, wTitle)
+	add("dir", strings.Join([]string{shortPath(s.CWD), s.Branch, s.Profile, s.ID}, " "), wMeta)
+	if s.mem != nil {
+		for i := len(s.mem.Summaries) - 1; i >= 0; i-- {
+			m := s.mem.Summaries[i]
+			for _, f := range []struct{ k, v string }{
+				{"request", m.Request}, {"completed", m.Completed}, {"learned", m.Learned},
+				{"investigated", m.Investigated}, {"next", m.NextSteps}, {"notes", m.Notes},
+			} {
+				add("mem "+f.k, f.v, wMemSum)
+			}
+		}
+		for i := len(s.mem.Obs) - 1; i >= 0; i-- {
+			o := s.mem.Obs[i]
+			add("mem "+o.Type, o.Title+" — "+o.Subtitle, wMemObs)
+			for _, f := range o.Facts {
+				add("mem fact", f, wMemFact)
+			}
+		}
+	}
+	for i := len(s.Prompts) - 1; i >= 0; i-- {
+		add(fmt.Sprintf("prompt %d", i+1), s.Prompts[i], wPrompt)
+	}
+	sort.SliceStable(hs, func(a, b int) bool { return hs[a].score > hs[b].score })
+	x.cache[s] = hs
+	return hs
+}
+
+// snippet renders h.Text as at most width cells around its first match,
+// matched tokens in hl.
+func snippet(h Hit, width int, hl, base lipgloss.Style) string {
+	r := []rune(h.Text)
+	mark := make([]bool, len(r))
+	first := len(r)
+	for _, sp := range h.Spans {
+		first = min(first, sp[0])
+		for i := sp[0]; i < sp[1] && i < len(r); i++ {
+			mark[i] = true
+		}
+	}
+	start := 0
+	// shift only when the first match wouldn't fit (runes ≈ cells; CJK is 2)
+	if lead := width / 4; first > lead && lipgloss.Width(string(r[:min(len(r), first+12)])) > width {
+		start = first - lead
+		// back up to a word start, at most a few runes
+		for k := 0; k < 8 && start > 0 && r[start-1] != ' '; k++ {
+			start--
+		}
+	}
+	var b strings.Builder
+	if start > 0 {
+		b.WriteString(base.Render("…"))
+	}
+	for i := start; i < len(r); {
+		j := i
+		for j < len(r) && mark[j] == mark[i] {
+			j++
+		}
+		st := base
+		if mark[i] {
+			st = hl
+		}
+		b.WriteString(st.Render(string(r[i:j])))
+		i = j
+	}
+	return ansi.Truncate(b.String(), width, "…")
+}

@@ -4,11 +4,14 @@ import (
 	"math"
 	"math/bits"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Engine is a local BM25 search over loaded sessions. No network.
@@ -43,27 +46,30 @@ const (
 // NewEngine indexes ss (newest first, as Scan returns them).
 func NewEngine(ss []*Session) *Engine {
 	e := &Engine{docs: ss, dl: make([]float64, len(ss)), post: map[string][]posting{}}
-	var total float64
-	for i, s := range ss {
-		tf := map[string]float64{}
-		add := func(text string, w float64) {
-			for _, t := range tokenize(text) {
-				tf[t] += w
+	// Tokenizing is most of startup (MBs of prompts): do docs in parallel.
+	tfs := make([]map[string]*float64, len(ss))
+	var wg sync.WaitGroup
+	next := make(chan int)
+	for range min(runtime.GOMAXPROCS(0), max(1, len(ss))) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range next {
+				tfs[i] = docTF(ss[i])
 			}
-		}
-		add(s.Title, wTitle)
-		add(strings.Join([]string{shortPath(s.CWD), s.Branch, s.Profile, s.ID}, " "), wMeta)
-		for _, p := range s.Prompts {
-			add(p, wPrompt)
-		}
-		if s.mem != nil {
-			add(s.mem.summaryText(), wMemSum)
-			add(s.mem.obsTitles(), wMemObs)
-			add(s.mem.obsFacts(), wMemFact)
-		}
+		}()
+	}
+	for i := range ss {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+
+	var total float64
+	for i, tf := range tfs {
 		for t, v := range tf {
-			e.post[t] = append(e.post[t], posting{i, v})
-			e.dl[i] += v
+			e.post[t] = append(e.post[t], posting{i, *v})
+			e.dl[i] += *v
 		}
 		total += e.dl[i]
 	}
@@ -76,6 +82,33 @@ func NewEngine(ss []*Session) *Engine {
 	}
 	sort.Strings(e.vocab)
 	return e
+}
+
+// docTF is a session's weighted term frequencies. Values are pointers so a
+// repeated token is a map lookup on its bytes, with no string allocated.
+func docTF(s *Session) map[string]*float64 {
+	tf := map[string]*float64{}
+	add := func(text string, w float64) {
+		scanTokens(text, func(tok []byte, _, _ int) {
+			if p, ok := tf[string(tok)]; ok {
+				*p += w
+				return
+			}
+			v := w
+			tf[string(tok)] = &v
+		})
+	}
+	add(s.Title, wTitle)
+	add(strings.Join([]string{shortPath(s.CWD), s.Branch, s.Profile, s.ID}, " "), wMeta)
+	for _, p := range s.Prompts {
+		add(p, wPrompt)
+	}
+	if s.mem != nil {
+		add(s.mem.summaryText(), wMemSum)
+		add(s.mem.obsTitles(), wMemObs)
+		add(s.mem.obsFacts(), wMemFact)
+	}
+	return tf
 }
 
 // Search ranks sessions for query by keywords only. Empty query (after time
@@ -301,40 +334,94 @@ func isCJK(r rune) bool {
 // bigrams since they have no spaces. Single latin letters are dropped.
 func tokenize(text string) []string {
 	var out []string
+	for _, t := range tokenSpans(text) {
+		out = append(out, t.t)
+	}
+	return out
+}
+
+// tokSpan is a token and its rune range [a, b) in the source text.
+type tokSpan struct {
+	t    string
+	a, b int
+}
+
+// tokenSpans is tokenize keeping where each token came from, so a match can
+// be shown in context.
+func tokenSpans(text string) []tokSpan {
+	var out []tokSpan
+	scanTokens(text, func(tok []byte, a, b int) { out = append(out, tokSpan{string(tok), a, b}) })
+	return out
+}
+
+// scanTokens calls emit for each token of text (lowercased, as bytes valid
+// only during the call) with its rune range [a, b).
+func scanTokens(text string, emit func(tok []byte, a, b int)) {
 	var word, cjk []rune
+	var buf []byte
+	wStart, cStart := 0, 0
+	emitRunes := func(rs []rune, a int) {
+		buf = buf[:0]
+		for _, r := range rs {
+			buf = utf8.AppendRune(buf, r)
+		}
+		emit(buf, a, a+len(rs))
+	}
 	flushWord := func() {
 		if len(word) >= 2 || (len(word) == 1 && unicode.IsDigit(word[0])) {
-			out = append(out, string(word))
+			emitRunes(word, wStart)
 		}
 		word = word[:0]
 	}
 	flushCJK := func() {
 		switch {
 		case len(cjk) == 1:
-			out = append(out, string(cjk))
+			emitRunes(cjk, cStart)
 		case len(cjk) > 1:
 			for i := 0; i+1 < len(cjk); i++ {
-				out = append(out, string(cjk[i:i+2]))
+				emitRunes(cjk[i:i+2], cStart+i)
 			}
 		}
 		cjk = cjk[:0]
 	}
+	i := 0
 	for _, r := range text {
 		switch {
+		case r < utf8.RuneSelf && (r >= 'a' && r <= 'z' || r >= '0' && r <= '9'):
+			flushCJK()
+			if len(word) == 0 {
+				wStart = i
+			}
+			word = append(word, r)
+		case r < utf8.RuneSelf && r >= 'A' && r <= 'Z':
+			flushCJK()
+			if len(word) == 0 {
+				wStart = i
+			}
+			word = append(word, r+'a'-'A')
+		case r < utf8.RuneSelf:
+			flushWord()
+			flushCJK()
 		case isCJK(r):
 			flushWord()
+			if len(cjk) == 0 {
+				cStart = i
+			}
 			cjk = append(cjk, r)
 		case unicode.IsLetter(r) || unicode.IsDigit(r):
 			flushCJK()
+			if len(word) == 0 {
+				wStart = i
+			}
 			word = append(word, unicode.ToLower(r))
 		default:
 			flushWord()
 			flushCJK()
 		}
+		i++
 	}
 	flushWord()
 	flushCJK()
-	return out
 }
 
 var stopwords = map[string]bool{

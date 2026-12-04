@@ -35,6 +35,16 @@ Data comes straight from the session `.jsonl` files: the AI title (or `/rename` 
 
 The TUI draws on stderr, so `csess -print | pbcopy` works.
 
+### What each row shows
+
+    Sleep feedback "where you slept" question in climate_pilot     ← headline: what it's about now
+    prompt 52: also ask me where did i sleep                       ← with a query: where it matched
+    work ◆ · 2h ago · ~/repos/climate-pilot
+
+- **Headline:** your `/rename` title if set; else claude-mem's latest request (first clause), since Claude's own ai-title is written from the opening prompts and goes stale in long or `/clear`-reused sessions; else that ai-title. The preview shows the ai-title as `started as:` when they differ.
+- **Second line:** with no query, the latest activity (`↳` newest claude-mem observation, or the last prompt with some substance). With a query, the best place it matched: field (`title`, `prompt 7`, `mem request`, `mem bugfix`, `mem fact`, `dir`, …) and a snippet with the matched words highlighted, prefix and typo matches included. `≈ meaning` means no shared words; it was found by the embedding.
+- **Preview:** a `Why it matched` section lists up to 8 places, best first (more query words, then heavier fields), with how many of the query's words were found.
+
 ### Where the session opens (`-open`)
 
 | `-open` | Effect |
@@ -47,6 +57,10 @@ The TUI draws on stderr, so `csess -print | pbcopy` works.
 `kitty-window` never reuses a running kitty (no `--single-instance`, no remote control), so the session can't end up inside another app's kitty instance. `kitty-tab` uses remote control (`kitty @ launch` over `$KITTY_LISTEN_ON`, needs `allow_remote_control` + `listen_on`); outside kitty it falls back to a fresh kitty window. `CSESS_OPEN` sets the default, so a launcher can do:
 
     CSESS_OPEN=kitty-window csess     # e.g. from an Alfred / kitty hotkey
+
+## Startup
+
+The TUI draws from caches (~25 ms warm, ~140 ms after idle): the parse index, the claude-mem copy, and a keyword index built in parallel. The claude-mem db and the embeddings load behind it and update the list when they land. `CSESS_TRACE=1 csess` prints per-phase timings (and background load times on exit); `CSESS_TRACE=exit` stops before the TUI.
 
 ## Search
 
@@ -65,7 +79,7 @@ With the embedding model installed, every query is also matched by meaning, as i
 - **embedd first:** if the [embedd](../embedd) service is running (`~/.local/state/embedd/embedd.sock`, `-embedd SOCK` or `EMBEDD_SOCK`; `-embedd ''` skips it), csess gets its vectors from there, so your vocab file (`~/.config/embedd/vocab.yaml`: `azan: [prayer times, …]`) applies. Otherwise csess runs the model in-process without the vocab. The header shows which: `≈ embedd` or `≈ local`.
 - **Model:** [potion-multilingual-128M](https://huggingface.co/minishlab/potion-multilingual-128M) (Model2Vec, MIT), run in pure Go: no Python, no Ollama, no server, no network. The code is mailsync's `internal/embed`, copied to `internal/embed`.
 - **Shared with mailsync:** if `mailsync index model` already downloaded it (`~/.local/state/mailsync/models/potion-multilingual-128M`), csess uses that copy. Otherwise run `csess -fetch-model` (~530 MB, pinned revision, SHA-256 checked) into `~/.local/share/csess/models`. `-model DIR` or `CSESS_MODEL` points elsewhere. Without a model csess runs keywords only.
-- **What's embedded:** one 256-dim vector per session from its title, the claude-mem summary and observation titles, then prompts (first 2,000 characters). Vectors are cached in `~/.cache/csess/vecs.gob` by text hash under the embedder's version, so only new or changed sessions are embedded (~2 ms each). Editing the vocab or switching between embedd and local changes the version and re-embeds everything once (~1–2 s). Startup with the cache: ~15 ms. To pay that cost up front, run `csess -index`: it embeds every session (all days unless `-days` is given) and exits, taking ~2 s for ~460 sessions.
+- **What's embedded:** one 256-dim vector per session from its title, the claude-mem summary and observation titles, then prompts (first 2,000 characters). Vectors are cached in `~/.cache/csess/vecs.gob` by text hash under the embedder's version, so only new or changed sessions are embedded (~2 ms each). Editing the vocab or switching between embedd and local changes the version and re-embeds everything once (~1–2 s). Loading happens after the TUI is up (keywords work meanwhile); with the cache it's ~15 ms warm. To pay that cost up front, run `csess -index`: it embeds every session (all days unless `-days` is given) and exits, taking ~2 s for ~460 sessions.
 - **Ranking:** keyword hits and close meaning matches are merged by reciprocal rank fusion, with meaning weighted ×2. Keyword matching is fuzzy (half the words, prefixes, typos), so a keyword hit alone is weak evidence. A session found only by meaning (marked `≈`) needs a similarity of at least 0.45 and within 0.15 of the best match; at most 30 are added.
 - **Limits:** a small static model. It knows common words and phrasing, not your own names, so `prayer times` finds sessions titled "azan" only with an embedd vocab entry for it.
 
@@ -78,7 +92,7 @@ If the [claude-mem](https://github.com/thedotmack/claude-mem) plugin is installe
 - **Preview:** a `claude-mem` section shows the latest Request / Completed / Learned / Next, and the last 12 observations.
 - **ctrl+o:** start a *new* claude in the session's profile and dir, with the summary, next steps and recent observations as its first prompt (plus the transcript path for detail). Useful when the old session is long or compacted and resuming it is heavy. `-print` shows that command too.
 
-Loading takes ~15–25 ms. `-mem PATH` (or `CSESS_MEM_DB`) points elsewhere; `-mem ''` turns it off. If the db is missing csess works as before; if its schema changed, csess prints a warning and ignores it.
+The list starts from the last run's copy (`~/.cache/csess/mem.gob`) and the db is re-read in the background: ~15 ms warm, but ~250 ms after the machine has been idle, which used to delay startup. `-mem PATH` (or `CSESS_MEM_DB`) points elsewhere; `-mem ''` turns it off. If the db is missing csess works as before; if its schema changed, csess prints a warning and ignores it.
 
 ## Index
 
