@@ -35,12 +35,8 @@ type Session struct {
 	Prompts    []string
 	LastReply  string
 
-	// AI index (csess -index); SummaryPrompts = len(Prompts) when summarized
-	Summary        string
-	Keywords       string
-	SummaryPrompts int
-
 	haystack string // lowercased search text
+	mem      *Mem   // claude-mem data (LoadMem); unexported so the gob cache skips it
 }
 
 type rawLine struct {
@@ -228,7 +224,7 @@ func firstLine(s string, max int) string {
 
 func (s *Session) buildHaystack() {
 	var b strings.Builder
-	for _, x := range []string{s.Title, s.Profile, s.CWD, s.Branch, s.ID, s.Summary, s.Keywords} {
+	for _, x := range []string{s.Title, s.Profile, s.CWD, s.Branch, s.ID} {
 		b.WriteString(x)
 		b.WriteByte('\n')
 	}
@@ -284,7 +280,7 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 			defer wg.Done()
 			for i := range ch {
 				j := jobs[i]
-				s, old := opt.Index.lookup(j.path, j.size, j.mod)
+				s := opt.Index.lookup(j.path, j.size, j.mod)
 				if s == nil {
 					f, err := os.Open(j.path)
 					if err != nil {
@@ -298,9 +294,6 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 					s.ID = strings.TrimSuffix(filepath.Base(j.path), ".jsonl")
 					if s.Updated.IsZero() || j.mod.After(s.Updated) {
 						s.Updated = j.mod
-					}
-					if old != nil { // keep summary; NeedsSummary flags it if prompts grew
-						s.Summary, s.Keywords, s.SummaryPrompts = old.Summary, old.Keywords, old.SummaryPrompts
 					}
 					s.Path = j.path
 					opt.Index.put(j.path, j.size, j.mod, s)

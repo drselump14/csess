@@ -62,26 +62,14 @@ type model struct {
 	w, h     int
 	previewd string
 	chosen   *Session
+	fresh    bool // ctrl+o: start a new session seeded from claude-mem
 
-	// AI search (ctrl+s) via aichat
-	aiModel  string
-	aiSeq    int // bumped per request; stale replies are dropped
-	aiBusy   bool
-	aiActive bool       // list shows aiHits instead of keyword matches
-	aiHits   []*Session // ranked, all profiles
-	aiQuery  string
-	aiErr    string
-	aiDelay  time.Duration         // auto AI search after typing pause; 0 = off
-	typeSeq  int                   // bumped per edit; debounce ticks compare it
-	aiCache  map[string][]*Session // query -> hits
+	sem       *Semantic         // local meaning search; nil = keywords only
+	byMeaning map[*Session]bool // shown sessions found only by meaning (≈)
+	note      string            // one-line message in the header
 }
 
-// typingPausedMsg fires aiDelay after an edit; stale if seq != typeSeq.
-type typingPausedMsg struct{ seq int }
-
-const aiAutoMinChars = 3
-
-func newModel(all []*Session, profiles []Profile, aiModel string, aiDelay time.Duration) model {
+func newModel(all []*Session, profiles []Profile, sem *Semantic) model {
 	ti := textinput.New()
 	ti.Placeholder = "search titles, prompts, dirs…"
 	ti.Prompt = "❯ "
@@ -91,7 +79,7 @@ func newModel(all []*Session, profiles []Profile, aiModel string, aiDelay time.D
 	for _, p := range profiles {
 		pf = append(pf, p.Name)
 	}
-	m := model{all: all, profiles: pf, input: ti, engine: NewEngine(all), aiModel: aiModel, aiDelay: aiDelay, aiCache: map[string][]*Session{}}
+	m := model{all: all, profiles: pf, input: ti, engine: NewEngine(all), sem: sem}
 	m.refilter()
 	return m
 }
@@ -100,12 +88,8 @@ func (m *model) refilter() {
 	q := m.input.Value()
 	want := m.profiles[m.pf]
 	m.shown = m.shown[:0]
-	var src []*Session
-	if m.aiActive {
-		src = m.aiHits
-	} else {
-		src = m.engine.Search(q, time.Now())
-	}
+	src, byMeaning := m.engine.Hybrid(q, time.Now(), m.sem)
+	m.byMeaning = byMeaning
 	for _, s := range src {
 		if want == "" || s.Profile == want {
 			m.shown = append(m.shown, s)
@@ -142,11 +126,7 @@ func (m *model) syncPreview() {
 		return
 	}
 	if len(m.shown) == 0 {
-		msg := "no sessions match · ctrl+s to ask AI"
-		if m.aiActive {
-			msg = "AI found no matching sessions · esc to go back"
-		}
-		m.vp.SetContent(sMuted.Render(msg))
+		m.vp.SetContent(sMuted.Render("no sessions match"))
 		m.previewd = ""
 		return
 	}
@@ -173,45 +153,26 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.clampOffset()
 		m.syncPreview()
 		return m, nil
-	case typingPausedMsg:
-		if msg.seq != m.typeSeq || m.aiBusy || m.aiActive {
-			return m, nil
-		}
-		if len([]rune(strings.TrimSpace(m.input.Value()))) < aiAutoMinChars {
-			return m, nil
-		}
-		return m.startAI()
-	case aiResultMsg:
-		if msg.seq != m.aiSeq {
-			return m, nil // superseded
-		}
-		m.aiBusy = false
-		if msg.err != nil {
-			m.aiErr = msg.err.Error()
-			return m, nil
-		}
-		m.aiCache[m.aiQuery] = msg.hits
-		m.aiActive, m.aiHits = true, msg.hits
-		m.cursor, m.offset = 0, 0
-		m.refilter()
-		return m, nil
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "ctrl+c":
 			return m, tea.Quit
-		case "ctrl+s":
-			return m.startAI()
 		case "esc":
-			if m.aiBusy || m.aiActive || m.aiErr != "" {
-				m.cancelAI()
-				m.refilter()
-				return m, nil
-			}
 			if m.input.Value() != "" {
 				m.input.SetValue("")
 				m.refilter()
 				return m, nil
 			}
+			return m, tea.Quit
+		case "ctrl+o":
+			if len(m.shown) == 0 {
+				return m, nil
+			}
+			if m.shown[m.cursor].mem == nil {
+				m.note = "no claude-mem summary for this session; enter resumes it"
+				return m, nil
+			}
+			m.chosen, m.fresh = m.shown[m.cursor], true
 			return m, tea.Quit
 		case "enter":
 			if len(m.shown) > 0 {
@@ -255,47 +216,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	if m.input.Value() != before {
-		m.cancelAI()
+		m.note = ""
 		m.cursor, m.offset = 0, 0
 		m.refilter()
-		if m.aiDelay > 0 {
-			m.typeSeq++
-			seq := m.typeSeq
-			cmd = tea.Batch(cmd, tea.Tick(m.aiDelay, func(time.Time) tea.Msg { return typingPausedMsg{seq} }))
-		}
 	}
 	return m, cmd
-}
-
-// startAI sends the current query to aichat over every loaded session.
-func (m model) startAI() (tea.Model, tea.Cmd) {
-	q := strings.TrimSpace(m.input.Value())
-	if q == "" {
-		m.aiErr = "type a question first, then ctrl+s"
-		return m, nil
-	}
-	if _, err := exec.LookPath("aichat"); err != nil {
-		m.aiErr = "aichat not found in PATH"
-		return m, nil
-	}
-	m.aiSeq++
-	m.aiErr, m.aiQuery = "", q
-	if hits, ok := m.aiCache[q]; ok {
-		m.aiActive, m.aiHits = true, hits
-		m.cursor, m.offset = 0, 0
-		m.refilter()
-		return m, nil
-	}
-	m.aiBusy = true
-	return m, aiSearchCmd(m.aiSeq, m.aiModel, q, m.all)
-}
-
-// cancelAI leaves AI mode and drops any in-flight reply.
-func (m *model) cancelAI() {
-	if m.aiBusy {
-		m.aiSeq++
-	}
-	m.aiBusy, m.aiActive, m.aiHits, m.aiErr = false, false, nil, ""
 }
 
 func (m *model) move(d int) {
@@ -319,12 +244,12 @@ func (m model) View() string {
 	count := sMuted.Render(fmt.Sprintf("%d/%d", len(m.shown), len(m.all)))
 	status := ""
 	switch {
-	case m.aiBusy:
-		status = "  " + sSelTitle.Render("✦ asking aichat…")
-	case m.aiErr != "":
-		status = "  " + sErr.Render("✦ "+m.aiErr)
-	case m.aiActive:
-		status = "  " + sSelTitle.Render("✦ AI ranked")
+	case m.note != "":
+		status = "  " + sErr.Render(m.note)
+	case len(m.byMeaning) > 0:
+		status = "  " + sSelTitle.Render(fmt.Sprintf("≈ %d by meaning", len(m.byMeaning))) + sMuted.Render(" ("+m.sem.label()+")")
+	case m.sem != nil:
+		status = "  " + sMuted.Render("≈ "+m.sem.label())
 	}
 	header := lipgloss.JoinHorizontal(lipgloss.Top, m.input.View(), "  ", chip, " ", count, status)
 	header = ansi.Truncate(header, m.w, "")
@@ -340,7 +265,7 @@ func (m model) View() string {
 	sep := sMuted.Render(strings.Repeat("│\n", m.bodyHeight()-1) + "│")
 	body := lipgloss.JoinHorizontal(lipgloss.Top, list, " ", sep, " ", m.vp.View())
 
-	help := sMuted.Render("↑↓/^n^p move · type to search · ^s ask AI · tab profile · ^d/^u scroll preview · enter resume · esc clear/quit")
+	help := sMuted.Render("↑↓/^n^p move · type to search · tab profile · ^d/^u scroll preview · enter resume · ^o new from summary · esc clear/quit")
 	return header + "\n\n" + body + "\n" + ansi.Truncate(help, m.w, "…")
 }
 
@@ -352,7 +277,14 @@ func (m model) renderRow(s *Session, sel bool, w int) []string {
 		ts = sSelTitle
 	}
 	title := ts.Render(ansi.Truncate(s.Title, w-3, "…"))
-	meta := profileStyle(s.Profile).Render(s.Profile) + sMuted.Render(" · "+relTime(s.Updated)+" · "+shortPath(s.CWD))
+	mark := ""
+	if s.mem != nil {
+		mark = sSelTitle.Render(" ◆")
+	}
+	if m.byMeaning[s] {
+		mark += sSelTitle.Render(" ≈")
+	}
+	meta := profileStyle(s.Profile).Render(s.Profile) + mark + sMuted.Render(" · "+relTime(s.Updated)+" · "+shortPath(s.CWD))
 	return []string{
 		bar + title,
 		bar + ansi.Truncate(meta, w-3, "…"),
@@ -375,6 +307,25 @@ func renderPreview(s *Session, w int) string {
 	kv("started", s.Started.Local().Format("2006-01-02 15:04"))
 	kv("updated", s.Updated.Local().Format("2006-01-02 15:04")+"  ("+relTime(s.Updated)+")")
 	kv("prompts", fmt.Sprint(len(s.Prompts)))
+
+	if s.mem != nil {
+		l := s.mem.Latest()
+		b.WriteString("\n" + sHeading.Render("claude-mem") + sMuted.Render(fmt.Sprintf("  %d summaries · %d observations · ^o new session from this", len(s.mem.Summaries), len(s.mem.Obs))) + "\n")
+		sec := func(k, v string) {
+			if v != "" {
+				b.WriteString(wrap.Render(sTitle.Render(k)+" "+clip(oneLine(v), 600)) + "\n")
+			}
+		}
+		sec("Request:", l.Request)
+		sec("Completed:", l.Completed)
+		sec("Learned:", l.Learned)
+		sec("Next:", l.NextSteps)
+		if n := len(s.mem.Obs); n > 0 {
+			for _, o := range s.mem.Obs[max(0, n-12):] {
+				b.WriteString(wrap.Render(sMuted.Render("• ["+o.Type+"] ")+clip(o.Title, 160)) + "\n")
+			}
+		}
+	}
 
 	b.WriteString("\n" + sHeading.Render("Prompts") + "\n")
 	for i, p := range s.Prompts {
@@ -460,6 +411,16 @@ func resumeCmd(s *Session) (string, []string, []string) {
 	return bin, []string{"claude", "--resume", s.ID}, env
 }
 
+// sessionCmd is resumeCmd, or with fresh a new claude in the same profile and
+// dir whose first prompt is s's claude-mem summary (see freshPrompt).
+func sessionCmd(s *Session, fresh bool) (string, []string, []string) {
+	bin, argv, env := resumeCmd(s)
+	if fresh && s.mem != nil {
+		argv = []string{"claude", freshPrompt(s)}
+	}
+	return bin, argv, env
+}
+
 func envOr(k, def string) string {
 	if v := os.Getenv(k); v != "" {
 		return v
@@ -474,12 +435,22 @@ func main() {
 	printOnly := flag.Bool("print", false, "print the resume command instead of running it")
 	openMode := flag.String("open", envOr("CSESS_OPEN", openHere), "where to resume: here (exec in this terminal), kitty-window, kitty-tab, or a sh command run with $CSESS_CMD etc. (env CSESS_OPEN)")
 	useTmux := flag.Bool("tmux", os.Getenv("CSESS_TMUX") != "0", "resume inside a new tmux session (survives the terminal quitting); a session that is already running is focused instead either way (env CSESS_TMUX=0 disables)")
-	aiDelay := flag.Duration("ai-delay", 0, "also run AI search automatically after typing pauses this long, e.g. 700ms (0 = only on ctrl+s)")
-	aiModel := flag.String("ai-model", os.Getenv("CSESS_AI_MODEL"), "aichat model for ctrl+s AI search (default: aichat's configured model; env CSESS_AI_MODEL)")
-	buildIndex := flag.Bool("index", false, "summarize sessions via aichat into the index (respects -days, -profiles), then exit")
+	semOn := flag.Bool("semantic", true, "also match by meaning with the local embedding model (no network)")
+	embeddSock := flag.String("embedd", defaultEmbeddSock(), "embedd service socket for -semantic (env EMBEDD_SOCK; \"\" = don't use it)")
+	modelDir := flag.String("model", defaultModelDir(), "Model2Vec model dir, used in-process when embedd isn't running (env CSESS_MODEL; mailsync's is reused when installed)")
+	indexOnly := flag.Bool("index", false, "embed every session into the vector cache (all days unless -days is given), print a summary, then exit; e.g. after editing the embedd vocab")
+	fetchModel := flag.Bool("fetch-model", false, "download the embedding model (~530 MB, pinned, SHA-256 checked) into "+shortPath(ownModelDir())+", then exit")
+	memPath := flag.String("mem", defaultMemPath(), "claude-mem db to read summaries/observations from (\"\" = off; env CSESS_MEM_DB)")
 	noCache := flag.Bool("no-cache", false, "ignore and don't write the index at "+shortPath(defaultIndexPath()))
 	flag.Parse()
 
+	if *fetchModel {
+		if err := fetchModelCmd(ownModelDir()); err != nil {
+			fmt.Fprintln(os.Stderr, "csess:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	profiles, err := parseProfiles(*profSpec)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "csess:", err)
@@ -489,6 +460,17 @@ func main() {
 	if !*noCache {
 		ix = LoadIndex(defaultIndexPath())
 	}
+	if *indexOnly {
+		daysSet := false
+		flag.Visit(func(f *flag.Flag) { daysSet = daysSet || f.Name == "days" })
+		if !daysSet {
+			*days = 0
+		}
+		if !*semOn || *noCache {
+			fmt.Fprintln(os.Stderr, "csess: -index needs -semantic and the cache")
+			os.Exit(2)
+		}
+	}
 	opt := ScanOptions{IncludeHidden: *showAll, HiddenProjects: []string{"claude-mem-observer-sessions"}, Index: ix}
 	if *days > 0 {
 		opt.Since = time.Now().Add(-time.Duration(*days) * 24 * time.Hour)
@@ -497,43 +479,52 @@ func main() {
 	if err := ix.Save(); err != nil {
 		fmt.Fprintln(os.Stderr, "csess: save index:", err)
 	}
-	if *buildIndex {
-		if ix == nil {
-			fmt.Fprintln(os.Stderr, "csess: -index needs the cache (drop -no-cache)")
-			os.Exit(2)
+	if *memPath != "" {
+		if _, err := LoadMem(*memPath, sessions); err != nil {
+			fmt.Fprintln(os.Stderr, "csess: claude-mem (ignored):", err)
 		}
-		if _, err := exec.LookPath("aichat"); err != nil {
-			fmt.Fprintln(os.Stderr, "csess: aichat not found in PATH")
-			os.Exit(1)
-		}
-		n, err := BuildSummaries(ix, sessions, *aiModel, os.Stderr)
-		fmt.Fprintf(os.Stderr, "csess: %d sessions summarized\n", n)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "csess:", err)
-			os.Exit(1)
-		}
-		return
 	}
 	if len(sessions) == 0 {
 		fmt.Fprintln(os.Stderr, "csess: no sessions found")
 		os.Exit(1)
 	}
 
-	res, err := tea.NewProgram(newModel(sessions, profiles, *aiModel, *aiDelay), tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithOutput(os.Stderr)).Run()
+	var sem *Semantic
+	if *semOn {
+		vecPath := defaultVecPath()
+		if *noCache {
+			vecPath = ""
+		}
+		if sem, err = LoadSemantic(*embeddSock, *modelDir, vecPath, sessions); err != nil {
+			fmt.Fprintln(os.Stderr, "csess: embedding model (meaning search off):", err)
+		}
+		defer sem.Close()
+	}
+	if *indexOnly {
+		if sem == nil {
+			fmt.Fprintln(os.Stderr, "csess: no embedder (embedd not running and no model; see -fetch-model)")
+			os.Exit(1)
+		}
+		fmt.Printf("csess: %d sessions, %d embedded now, %d from cache · %s (%s)\n",
+			len(sessions), sem.fresh, len(sessions)-sem.fresh, sem.label(), sem.backend)
+		return
+	}
+
+	res, err := tea.NewProgram(newModel(sessions, profiles, sem), tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithOutput(os.Stderr)).Run()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "csess:", err)
 		os.Exit(1)
 	}
-	s := res.(model).chosen
+	s, fresh := res.(model).chosen, res.(model).fresh
 	if s == nil {
 		return
 	}
 	if *printOnly {
-		bin, argv, env := resumeCmd(s)
+		bin, argv, env := sessionCmd(s, fresh)
 		fmt.Println(shellLine(s, bin, argv, env))
 		return
 	}
-	if err := openSession(*openMode, *useTmux, s); err != nil {
+	if err := openSession(*openMode, *useTmux, s, fresh); err != nil {
 		fmt.Fprintln(os.Stderr, "csess:", err)
 		os.Exit(1)
 	}

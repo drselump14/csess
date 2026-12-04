@@ -30,9 +30,11 @@ const (
 	bm25B  = 0.75
 
 	wTitle   = 3.0
-	wSummary = 2.0
 	wMeta    = 1.5 // dir, branch, profile, id
 	wPrompt  = 1.0
+	wMemSum  = 1.5 // claude-mem summaries (request, learned, completed, ...)
+	wMemObs  = 1.0 // claude-mem observation titles
+	wMemFact = 0.5 // claude-mem observation facts
 
 	fPrefix = 0.7 // score factor for prefix matches ("auth" → "authentication")
 	fTypo   = 0.4 // one edit away, terms of 5+ runes
@@ -50,11 +52,14 @@ func NewEngine(ss []*Session) *Engine {
 			}
 		}
 		add(s.Title, wTitle)
-		add(s.Summary, wSummary)
-		add(s.Keywords, wSummary)
 		add(strings.Join([]string{shortPath(s.CWD), s.Branch, s.Profile, s.ID}, " "), wMeta)
 		for _, p := range s.Prompts {
 			add(p, wPrompt)
+		}
+		if s.mem != nil {
+			add(s.mem.summaryText(), wMemSum)
+			add(s.mem.obsTitles(), wMemObs)
+			add(s.mem.obsFacts(), wMemFact)
 		}
 		for t, v := range tf {
 			e.post[t] = append(e.post[t], posting{i, v})
@@ -73,9 +78,29 @@ func NewEngine(ss []*Session) *Engine {
 	return e
 }
 
-// Search ranks sessions for query. Empty query (after time words are
-// removed) returns sessions in their original order, date-filtered.
+// Search ranks sessions for query by keywords only. Empty query (after time
+// words are removed) returns sessions in their original order, date-filtered.
 func (e *Engine) Search(query string, now time.Time) []*Session {
+	out, _ := e.Hybrid(query, now, nil)
+	return out
+}
+
+// Semantic tuning (as in mailsync): a session found only by meaning needs a
+// cosine of at least semMin and within semBand of the best one, so a shared
+// generic word doesn't flood the list.
+const (
+	semMin    = 0.45
+	semBand   = 0.15
+	semExtras = 30   // most meaning-only sessions appended
+	rrfK      = 10.0 // small: a few hundred sessions, top ranks should dominate
+	semWeight = 2.0  // meaning outweighs fuzzy keyword hits in the fusion
+)
+
+// Hybrid is Search plus meaning (sem may be nil = keywords only): keyword
+// hits and close meaning matches, ranked by reciprocal rank fusion of the
+// keyword and semantic rankings. Sessions found only by meaning are also
+// returned in byMeaning.
+func (e *Engine) Hybrid(query string, now time.Time, sem *Semantic) (out []*Session, byMeaning map[*Session]bool) {
 	terms, from, to := parseQuery(query, now)
 	inRange := func(s *Session) bool {
 		if from.IsZero() {
@@ -88,13 +113,12 @@ func (e *Engine) Search(query string, now time.Time) []*Session {
 		return !start.After(to) && !s.Updated.Before(from)
 	}
 	if len(terms) == 0 {
-		var out []*Session
 		for _, s := range e.docs {
 			if inRange(s) {
 				out = append(out, s)
 			}
 		}
-		return out
+		return out, nil
 	}
 	if len(terms) > 64 {
 		terms = terms[:64]
@@ -144,11 +168,70 @@ func (e *Engine) Search(query string, now time.Time) []*Session {
 		}
 		return rs[a].s.Updated.After(rs[b].s.Updated)
 	})
-	out := make([]*Session, len(rs))
+	out = make([]*Session, len(rs))
 	for i, r := range rs {
 		out[i] = r.s
 	}
-	return out
+	if sem == nil {
+		return out, nil
+	}
+	qv := sem.query(strings.Join(terms, " "))
+	if qv == nil {
+		return out, nil
+	}
+
+	type simil struct {
+		s   *Session
+		cos float32
+	}
+	var sims []simil
+	for _, s := range e.docs {
+		if v := sem.vecs[s]; v != nil && inRange(s) {
+			sims = append(sims, simil{s, dot(qv, v)})
+		}
+	}
+	sort.SliceStable(sims, func(a, b int) bool { return sims[a].cos > sims[b].cos })
+	semRank := make(map[*Session]int, len(sims))
+	for i, x := range sims {
+		semRank[x.s] = i
+	}
+
+	// Keyword matching is fuzzy (half the words, prefixes, typos), so a
+	// keyword hit alone is weak evidence: rank keyword hits and close
+	// meaning matches together by reciprocal rank fusion of both rankings.
+	cand := make(map[*Session]float64, len(out))
+	for i, s := range out {
+		cand[s] = 1 / (rrfK + float64(i))
+	}
+	byMeaning = map[*Session]bool{}
+	if len(sims) > 0 {
+		floor := max(float32(semMin), sims[0].cos-semBand)
+		for _, x := range sims {
+			if x.cos < floor || len(byMeaning) == semExtras {
+				break
+			}
+			if _, kw := cand[x.s]; !kw {
+				cand[x.s] = 0
+				byMeaning[x.s] = true
+			}
+		}
+	}
+	for s := range cand {
+		if r, ok := semRank[s]; ok {
+			cand[s] += semWeight / (rrfK + float64(r))
+		}
+	}
+	out = out[:0]
+	for s := range cand {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if cand[out[a]] != cand[out[b]] {
+			return cand[out[a]] > cand[out[b]]
+		}
+		return out[a].Updated.After(out[b].Updated)
+	})
+	return out, byMeaning
 }
 
 // expand maps a query term to indexed terms with a score factor.

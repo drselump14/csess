@@ -111,11 +111,14 @@ func kittyArgs(mode, listen string, s *Session, bin string, argv, env []string) 
 // after handing the session to another process. If the session is already
 // running it is focused instead. With useTmux (and tmux installed), here and
 // kitty modes run claude inside a new tmux session (see tmux.go).
-func openSession(mode string, useTmux bool, s *Session) error {
-	if st := runningSession(s.ID); st != nil {
+//
+// With fresh, a new session is started from s's claude-mem summary instead
+// (see sessionCmd), even if s is still running.
+func openSession(mode string, useTmux bool, s *Session, fresh bool) error {
+	if st := runningSession(s.ID); st != nil && !fresh {
 		return focusRunning(st, mode, s)
 	}
-	bin, argv, env := resumeCmd(s)
+	bin, argv, env := sessionCmd(s, fresh)
 	tb := ""
 	if useTmux {
 		tb = tmuxBin()
@@ -125,7 +128,7 @@ func openSession(mode string, useTmux bool, s *Session) error {
 		// inside tmux already: run in place, like cwk/cpr
 		if tb != "" && os.Getenv("TMUX") == "" {
 			args := tmuxNewArgs(tmuxSessionName(s, time.Now()), s, bin, argv, env)
-			fmt.Printf("resuming %s session %s in tmux…\n", s.Profile, s.ID)
+			fmt.Printf("%s %s session %s in tmux…\n", verb(fresh), s.Profile, s.ID)
 			return syscall.Exec(tb, args, env)
 		}
 		if s.CWD != "" {
@@ -133,7 +136,7 @@ func openSession(mode string, useTmux bool, s *Session) error {
 				fmt.Fprintf(os.Stderr, "csess: cannot cd to %s: %v (resume may fail)\n", s.CWD, err)
 			}
 		}
-		fmt.Printf("resuming %s session %s…\n", s.Profile, s.ID)
+		fmt.Printf("%s %s session %s…\n", verb(fresh), s.Profile, s.ID)
 		return syscall.Exec(bin, argv, env)
 	case openKittyWindow, openKittyTab:
 		kbin, err := exec.LookPath("kitty")
@@ -187,4 +190,11 @@ func openCustom(mode string, s *Session, bin string, argv, env []string) error {
 		return fmt.Errorf("-open command: %w", err)
 	}
 	return nil
+}
+
+func verb(fresh bool) string {
+	if fresh {
+		return "continuing (new session from claude-mem summary of)"
+	}
+	return "resuming"
 }
