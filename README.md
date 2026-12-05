@@ -27,10 +27,12 @@ Data comes straight from the session `.jsonl` files: the AI title (or `/rename` 
 | --- | --- |
 | type | local ranked search (see below) |
 | ↑ ↓ / ctrl+p ctrl+n | move |
-| tab / shift+tab | cycle profile filter: all → work → personal |
+| tab / shift+tab | cycle filter: all → 📌 pinned → work → personal |
 | ctrl+d / ctrl+u, mouse wheel | scroll preview |
 | enter | `cd <session cwd>` and `exec claude --resume <id>` with that profile's `CLAUDE_CONFIG_DIR` |
 | ctrl+o | new session from the claude-mem summary (◆ sessions only), see below |
+| ctrl+t | pin / unpin the selected session |
+| ctrl+r | rename it (enter saves, esc cancels) |
 | esc | clear search, then quit |
 
 The TUI draws on stderr, so `csess -print | pbcopy` works.
@@ -57,6 +59,19 @@ The TUI draws on stderr, so `csess -print | pbcopy` works.
 `kitty-window` never reuses a running kitty (no `--single-instance`, no remote control), so the session can't end up inside another app's kitty instance. `kitty-tab` uses remote control (`kitty @ launch` over `$KITTY_LISTEN_ON`, needs `allow_remote_control` + `listen_on`); outside kitty it falls back to a fresh kitty window. `CSESS_OPEN` sets the default, so a launcher can do:
 
     CSESS_OPEN=kitty-window csess     # e.g. from an Alfred / kitty hotkey
+
+## Pins and names
+
+Pinned sessions (📌) come first when the search is empty, have their own tab filter, and are loaded even when older than `-days`. Pins live in `~/.local/state/csess/pins.json` (`CSESS_PINS` overrides).
+
+    csess pin [-title T] SESSION_ID   # pin, optionally renaming
+    csess unpin SESSION_ID
+    csess rename SESSION_ID TITLE...
+    csess pins                        # list pinned sessions
+
+Renaming appends the same `custom-title` record as Claude Code's `/rename`, so claude's `/resume` picker shows the name too; the transcript's mtime is kept so a rename doesn't make a session look recently active.
+
+From inside a session, the `pin-session` skill (`~/.claude/skills/pin-session`) runs `csess pin ${CLAUDE_SESSION_ID}`: `/pin-session`, `/pin-session my title`, `/pin-session unpin`, or just "pin this session as …".
 
 ## Startup
 

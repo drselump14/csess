@@ -228,6 +228,7 @@ type ScanOptions struct {
 	IncludeHidden  bool     // include noise projects (e.g. claude-mem observer)
 	HiddenProjects []string // substrings of project dir names to skip
 	Index          *Index   // parse cache; nil = always parse
+	Keep           Pins     // session ids loaded whatever their age (pinned)
 }
 
 // Scan loads sessions from every profile's projects dir, newest first.
@@ -262,7 +263,8 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 			for i := range ch {
 				j := jobs[i]
 				fi, err := os.Stat(j.path)
-				if err != nil || fi.ModTime().Before(opt.Since) {
+				_, keep := opt.Keep[strings.TrimSuffix(filepath.Base(j.path), ".jsonl")]
+				if err != nil || fi.ModTime().Before(opt.Since) && !keep {
 					continue
 				}
 				mod, size := fi.ModTime(), fi.Size()

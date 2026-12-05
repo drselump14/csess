@@ -71,6 +71,11 @@ type model struct {
 	explain   *Explainer        // why shown sessions match the query; nil = no query
 	note      string            // one-line message in the header
 
+	pins     Pins
+	pinsPath string
+	renaming *Session        // ctrl+r: session whose title is being edited
+	rename   textinput.Model // the title editor
+
 	// background loading (Init): claude-mem db, then embeddings
 	memPath, memCache string
 	loadSem           func([]*Session) (*Semantic, error) // nil = meaning search off
@@ -84,11 +89,11 @@ func newModel(all []*Session, profiles []Profile, engine *Engine, sem *Semantic)
 	ti.Prompt = "❯ "
 	ti.PromptStyle = sSelTitle
 	ti.Focus()
-	pf := []string{""}
+	pf := []string{"", pinnedFilter}
 	for _, p := range profiles {
 		pf = append(pf, p.Name)
 	}
-	m := model{all: all, profiles: pf, input: ti, engine: engine, sem: sem, loadStart: time.Now()}
+	m := model{all: all, profiles: pf, input: ti, engine: engine, sem: sem, loadStart: time.Now(), pins: Pins{}}
 	m.refilter()
 	return m
 }
@@ -100,8 +105,12 @@ func (m *model) refilter() {
 	src, byMeaning := m.engine.Hybrid(q, time.Now(), m.sem)
 	m.byMeaning = byMeaning
 	m.explain = m.engine.Explainer(q)
+	if strings.TrimSpace(q) == "" {
+		src = pinnedFirst(src, m.pins)
+	}
 	for _, s := range src {
-		if want == "" || s.Profile == want {
+		_, pinned := m.pins[s.ID]
+		if want == "" || s.Profile == want || want == pinnedFilter && pinned {
 			m.shown = append(m.shown, s)
 		}
 	}
@@ -111,6 +120,8 @@ func (m *model) refilter() {
 	m.clampOffset()
 	m.syncPreview()
 }
+
+const pinnedFilter = "📌" // the tab filter cycle's pinned-only entry
 
 const rowLines = 4 // title, why/what, meta, gap
 
@@ -239,7 +250,30 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.syncPreview()
 		return m, nil
 	case tea.KeyMsg:
+		if m.renaming != nil {
+			return m.updateRename(msg)
+		}
 		switch msg.String() {
+		case "ctrl+t":
+			if len(m.shown) > 0 {
+				m.togglePin(m.shown[m.cursor])
+			}
+			return m, nil
+		case "ctrl+r":
+			if len(m.shown) > 0 {
+				s := m.shown[m.cursor]
+				m.renaming = s
+				m.rename = textinput.New()
+				m.rename.Prompt = "rename ❯ "
+				m.rename.PromptStyle = sSelTitle
+				m.rename.CharLimit = 200
+				m.rename.Width = max(10, m.w-30)
+				m.rename.SetValue(s.Headline())
+				m.rename.CursorEnd()
+				m.input.Blur()
+				return m, m.rename.Focus()
+			}
+			return m, nil
 		case "ctrl+c":
 			return m, tea.Quit
 		case "esc":
@@ -308,6 +342,55 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+func (m model) updateRename(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "ctrl+c":
+		m.renaming = nil
+		return m, m.input.Focus()
+	case "enter":
+		s, title := m.renaming, oneLine(m.rename.Value())
+		m.renaming = nil
+		if title != "" && !(s.Named && title == s.Title) {
+			if err := renameSession(s.Path, s.ID, title); err != nil {
+				m.note = "rename failed: " + err.Error()
+			} else {
+				s.Title, s.Named = title, true
+				m.engine = NewEngine(m.all)
+				m.previewd = ""
+				m.refilter()
+				m.note = ""
+			}
+		}
+		return m, m.input.Focus()
+	}
+	var cmd tea.Cmd
+	m.rename, cmd = m.rename.Update(msg)
+	return m, cmd
+}
+
+func (m *model) togglePin(s *Session) {
+	if _, ok := m.pins[s.ID]; ok {
+		delete(m.pins, s.ID)
+	} else {
+		m.pins[s.ID] = time.Now()
+	}
+	if err := m.pins.Save(m.pinsPath); err != nil {
+		m.note = "pin not saved: " + err.Error()
+	}
+	m.previewd = ""
+	m.refilter()
+	if strings.TrimSpace(m.input.Value()) == "" { // list reordered: follow the session
+		for i, x := range m.shown {
+			if x == s {
+				m.cursor = i
+				break
+			}
+		}
+		m.clampOffset()
+		m.syncPreview()
+	}
+}
+
 func (m *model) move(d int) {
 	if len(m.shown) == 0 {
 		return
@@ -336,7 +419,12 @@ func (m model) View() string {
 	case m.sem != nil:
 		status = "  " + sMuted.Render("≈ "+m.sem.label())
 	}
-	header := lipgloss.JoinHorizontal(lipgloss.Top, m.input.View(), "  ", chip, " ", count, status)
+	search := m.input.View()
+	if m.renaming != nil {
+		search = m.rename.View()
+		status = "  " + sMuted.Render("enter save (also in claude's /resume) · esc cancel")
+	}
+	header := lipgloss.JoinHorizontal(lipgloss.Top, search, "  ", chip, " ", count, status)
 	header = ansi.Truncate(header, m.w, "")
 
 	lw := m.listWidth()
@@ -350,7 +438,7 @@ func (m model) View() string {
 	sep := sMuted.Render(strings.Repeat("│\n", m.bodyHeight()-1) + "│")
 	body := lipgloss.JoinHorizontal(lipgloss.Top, list, " ", sep, " ", m.vp.View())
 
-	help := sMuted.Render("↑↓/^n^p move · type to search · tab profile · ^d/^u scroll preview · enter resume · ^o new from summary · esc clear/quit")
+	help := sMuted.Render("↑↓/^n^p move · type to search · tab profile · ^d/^u scroll preview · enter resume · ^o new from summary · ^t pin · ^r rename · esc clear/quit")
 	return header + "\n\n" + body + "\n" + ansi.Truncate(help, m.w, "…")
 }
 
@@ -365,6 +453,9 @@ func (m model) renderRow(s *Session, sel bool, w int) []string {
 	mark := ""
 	if s.mem != nil {
 		mark = sSelTitle.Render(" ◆")
+	}
+	if _, ok := m.pins[s.ID]; ok {
+		title = "📌 " + ts.Render(ansi.Truncate(s.Headline(), w-6, "…"))
 	}
 	meta := profileStyle(s.Profile).Render(s.Profile) + mark + sMuted.Render(" · "+relTime(s.Updated)+" · "+shortPath(s.CWD))
 	return []string{
@@ -405,7 +496,11 @@ func (m model) renderPreview(s *Session, w int) string {
 	if a := s.Activity(); a != "" {
 		b.WriteString(wrap.Render(sMuted.Render("latest:     ")+clip(oneLine(a), 200)) + "\n")
 	}
-	b.WriteString(profileStyle(s.Profile).Render(s.Profile) + sMuted.Render(" · "+s.ID) + "\n")
+	pin := ""
+	if t, ok := m.pins[s.ID]; ok {
+		pin = sSelTitle.Render("📌 pinned ") + sMuted.Render(relTime(t)+" · ")
+	}
+	b.WriteString(pin + profileStyle(s.Profile).Render(s.Profile) + sMuted.Render(" · "+s.ID) + "\n")
 	kv := func(k, v string) {
 		if v != "" {
 			b.WriteString(wrap.Render(sMuted.Render(k+" ")+v) + "\n")
@@ -577,6 +672,23 @@ func main() {
 	fetchModel := flag.Bool("fetch-model", false, "download the embedding model (~530 MB, pinned, SHA-256 checked) into "+shortPath(ownModelDir())+", then exit")
 	memPath := flag.String("mem", defaultMemPath(), "claude-mem db to read summaries/observations from (\"\" = off; env CSESS_MEM_DB)")
 	noCache := flag.Bool("no-cache", false, "ignore and don't write the index at "+shortPath(defaultIndexPath()))
+	flag.Usage = func() {
+		o := flag.CommandLine.Output()
+		fmt.Fprintln(o, "usage: csess [flags]                 search and resume sessions (TUI)")
+		fmt.Fprintln(o, "       csess pin [-title T] SESSION_ID   pin (and optionally rename) a session")
+		fmt.Fprintln(o, "       csess unpin SESSION_ID")
+		fmt.Fprintln(o, "       csess rename SESSION_ID TITLE...  same as claude's /rename")
+		fmt.Fprintln(o, "       csess pins                        list pinned sessions")
+		fmt.Fprintln(o, "\nflags:")
+		flag.PrintDefaults()
+	}
+	if ok, err := runSubcommand(os.Args[1:], os.Stdout); ok {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "csess:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	flag.Parse()
 	trace := newTracer()
 
@@ -607,7 +719,9 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	opt := ScanOptions{IncludeHidden: *showAll, HiddenProjects: []string{"claude-mem-observer-sessions"}, Index: ix}
+	pinsPath := defaultPinsPath()
+	pins := LoadPins(pinsPath)
+	opt := ScanOptions{IncludeHidden: *showAll, HiddenProjects: []string{"claude-mem-observer-sessions"}, Index: ix, Keep: pins}
 	if *days > 0 {
 		opt.Since = time.Now().Add(-time.Duration(*days) * 24 * time.Hour)
 	}
@@ -661,6 +775,8 @@ func main() {
 	trace("mem cache")
 	mdl := newModel(sessions, profiles, NewEngine(sessions), nil)
 	mdl.memPath, mdl.memCache, mdl.loadSem = *memPath, memCache, loadSem
+	mdl.pins, mdl.pinsPath = pins, pinsPath
+	mdl.refilter() // pinned first
 
 	trace("engine")
 	if os.Getenv("CSESS_TRACE") == "exit" {
