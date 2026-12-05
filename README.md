@@ -62,7 +62,7 @@ The TUI draws on stderr, so `csess -print | pbcopy` works.
 
 ## Pins and names
 
-Pinned sessions (📌) come first when the search is empty, have their own tab filter, and are loaded even when older than `-days`. Pins live in `~/.local/state/csess/pins.json` (`CSESS_PINS` overrides).
+Pinned sessions (📌) come first: newest pin first when the search is empty, and ahead of other hits (in relevance order) when searching. They have their own tab filter, and are loaded even when older than `-days`. Pins live in `~/.local/state/csess/pins.json` (`CSESS_PINS` overrides).
 
     csess pin [-title T] SESSION_ID   # pin, optionally renaming
     csess unpin SESSION_ID

@@ -84,8 +84,14 @@ func TestPinSubcommands(t *testing.T) {
 func TestPinnedFirst(t *testing.T) {
 	a, b, c := &Session{ID: "a"}, &Session{ID: "b"}, &Session{ID: "c"}
 	now := time.Now()
-	got := pinnedFirst([]*Session{a, b, c}, Pins{"c": now.Add(-time.Hour), "b": now})
+	pins := Pins{"c": now.Add(-time.Hour), "b": now}
+	got := pinnedFirst([]*Session{a, b, c}, pins, true)
 	if got[0] != b || got[1] != c || got[2] != a {
-		t.Errorf("order %s%s%s", got[0].ID, got[1].ID, got[2].ID)
+		t.Errorf("by pin time: order %s%s%s", got[0].ID, got[1].ID, got[2].ID)
+	}
+	// search results: pinned hits go first but keep their relevance order
+	got = pinnedFirst([]*Session{a, c, b}, pins, false)
+	if got[0] != c || got[1] != b || got[2] != a {
+		t.Errorf("by relevance: order %s%s%s", got[0].ID, got[1].ID, got[2].ID)
 	}
 }

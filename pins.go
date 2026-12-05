@@ -215,9 +215,10 @@ func titleSuffix(t string) string {
 	return fmt.Sprintf(" as %q", oneLine(t))
 }
 
-// pinnedFirst moves pinned sessions to the front (newest pin first),
-// keeping the rest in order.
-func pinnedFirst(ss []*Session, p Pins) []*Session {
+// pinnedFirst moves pinned sessions to the front, keeping the rest in
+// order. byPinTime sorts the pinned ones newest pin first; otherwise they
+// keep their order in ss (search relevance).
+func pinnedFirst(ss []*Session, p Pins, byPinTime bool) []*Session {
 	if len(p) == 0 {
 		return ss
 	}
@@ -229,6 +230,8 @@ func pinnedFirst(ss []*Session, p Pins) []*Session {
 			rest = append(rest, s)
 		}
 	}
-	sort.SliceStable(pinned, func(a, b int) bool { return p[pinned[a].ID].After(p[pinned[b].ID]) })
+	if byPinTime {
+		sort.SliceStable(pinned, func(a, b int) bool { return p[pinned[a].ID].After(p[pinned[b].ID]) })
+	}
 	return append(pinned, rest...)
 }

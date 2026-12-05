@@ -105,9 +105,7 @@ func (m *model) refilter() {
 	src, byMeaning := m.engine.Hybrid(q, time.Now(), m.sem)
 	m.byMeaning = byMeaning
 	m.explain = m.engine.Explainer(q)
-	if strings.TrimSpace(q) == "" {
-		src = pinnedFirst(src, m.pins)
-	}
+	src = pinnedFirst(src, m.pins, strings.TrimSpace(q) == "")
 	for _, s := range src {
 		_, pinned := m.pins[s.ID]
 		if want == "" || s.Profile == want || want == pinnedFilter && pinned {
@@ -379,16 +377,14 @@ func (m *model) togglePin(s *Session) {
 	}
 	m.previewd = ""
 	m.refilter()
-	if strings.TrimSpace(m.input.Value()) == "" { // list reordered: follow the session
-		for i, x := range m.shown {
-			if x == s {
-				m.cursor = i
-				break
-			}
+	for i, x := range m.shown { // list reordered: follow the session
+		if x == s {
+			m.cursor = i
+			break
 		}
-		m.clampOffset()
-		m.syncPreview()
 	}
+	m.clampOffset()
+	m.syncPreview()
 }
 
 func (m *model) move(d int) {
