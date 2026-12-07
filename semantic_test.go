@@ -30,9 +30,11 @@ func fakeSem(ss []*Session) *Semantic {
 		}
 		return v
 	}
-	sem := &Semantic{embed: emb, vecs: map[*Session][]float32{}}
+	sem := &Semantic{embed: emb, vecs: map[*Session][][]float32{}}
 	for _, s := range ss {
-		sem.vecs[s] = emb(embedText(s))
+		for _, t := range chunkTexts(s) {
+			sem.vecs[s] = append(sem.vecs[s], emb(t))
+		}
 	}
 	return sem
 }

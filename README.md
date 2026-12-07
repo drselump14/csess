@@ -2,7 +2,7 @@
 
 Search recent Claude Code sessions across profiles (`~/.claude-work`, `~/.claude-personal`, …), preview what each one was about, and resume it with the right `CLAUDE_CONFIG_DIR` and working directory.
 
-Data comes straight from the session `.jsonl` files: the AI title (or `/rename` title), cwd, branch, every prompt, and the last reply. Search is local and ranked, by keywords and by meaning (a local embedding model, as in mailsync). Nothing leaves the machine.
+Data comes straight from the session `.jsonl` files: the AI title (or `/rename` title), cwd, branch, every prompt, Claude's replies, and the files it read or edited and the commands it ran. Search is local and ranked, by keywords and by meaning (a local embedding model, as in mailsync). Nothing leaves the machine.
 
 ## Build
 
@@ -10,8 +10,8 @@ Data comes straight from the session `.jsonl` files: the AI title (or `/rename` 
 
 ## Use
 
-    csess                       # work + personal, last 14 days
-    csess -days 0               # all history
+    csess                       # work + personal; lists the last 14 days, searches all history
+    csess -days 0               # list all history too
     csess -profiles default,work,personal
     csess -profiles work,lab=~/.claude-lab
     csess -all                  # include claude-mem observer sessions
@@ -44,8 +44,8 @@ The TUI draws on stderr, so `csess -print | pbcopy` works.
     work ◆ · 2h ago · ~/repos/climate-pilot
 
 - **Headline:** your `/rename` title if set; else claude-mem's latest request (first clause), since Claude's own ai-title is written from the opening prompts and goes stale in long or `/clear`-reused sessions; else that ai-title. The preview shows the ai-title as `started as:` when they differ.
-- **Second line:** with no query, the latest activity (`↳` newest claude-mem observation, or the last prompt with some substance). With a query, the best place it matched: field (`title`, `prompt 7`, `mem request`, `mem bugfix`, `mem fact`, `dir`, …) and a snippet with the matched words highlighted, prefix and typo matches included. `≈ meaning` means no shared words; it was found by the embedding.
-- **Preview:** a `Why it matched` section lists up to 8 places, best first (more query words, then heavier fields), with how many of the query's words were found.
+- **Second line:** with no query, the latest activity (`↳` newest claude-mem observation, or the last prompt with some substance). With a query, the best place it matched, in the exchange that ranked it: field (`title`, `prompt 7`, `reply 7`, `tool 7`, `mem request`, `mem bugfix`, `mem fact`, `dir`, …) and a snippet with the matched words highlighted, prefix and typo matches included. `≈ exchange 7` means no shared words; it was found by meaning, and that exchange is the closest.
+- **Preview:** a `Why it matched` section lists up to 8 places, best first (more query words, then heavier fields), with how many of the query's words were found. Below it, **Exchange N** shows the exchange that matched: your prompt, the matching files/commands Claude used (`ran`), and Claude's reply around the densest cluster of matched words.
 
 ### Where the session opens (`-open`)
 
@@ -79,7 +79,11 @@ The TUI draws from caches (~25 ms warm, ~140 ms after idle): the parse index, th
 
 ## Search
 
-Local, no network, ~1ms per keystroke. Sessions are ranked with BM25 over title (weighted ×3), dir/branch/profile/id (×1.5), claude-mem summaries (×1.5), prompts and claude-mem observation titles (×1), observation facts (×0.5), with a mild boost for recent sessions.
+Local, no network, ~3–12 ms per keystroke. A search covers all history; `-days` only limits the list while the search box is empty.
+
+BM25 runs over **passages**, not whole sessions: per session one unit for its title, dir/branch/profile/id and claude-mem notes, and one unit per exchange (your prompt, Claude's reply, the files and commands it used). Weights: title ×3, dir/branch/profile/id and claude-mem summaries ×1.5, prompts and observation titles ×1, commands/files ×0.8, replies ×0.6, observation facts ×0.5. A session scores by its best unit (plus a little for its other matching units), so words that occur together in one exchange beat the same words spread over a long session. Query words typed next to each other score extra where they're adjacent in the text (checked in the top 150 units), so `OLLAMA_NUM_PARALLEL` or `launchctl kickstart` find the exact line. Mild boost for recent sessions.
+
+Sessions with one unit holding **every** query word come first, by keyword score; meaning only nudges them (as mailsync learned, meaning mustn't bury an exact hit). Partial matches and meaning-only matches follow, fused as below.
 
 - Words don't all have to match: sessions matching more of them rank higher; at least half must match.
 - Prefixes match (`auth` → `authentication`); one typo is forgiven on words of 5+ letters (`terrafrom`).
@@ -94,8 +98,8 @@ With the embedding model installed, every query is also matched by meaning, as i
 - **embedd first:** if the [embedd](../embedd) service is running (`~/.local/state/embedd/embedd.sock`, `-embedd SOCK` or `EMBEDD_SOCK`; `-embedd ''` skips it), csess gets its vectors from there, so your vocab file (`~/.config/embedd/vocab.yaml`: `azan: [prayer times, …]`) applies. Otherwise csess runs the model in-process without the vocab. The header shows which: `≈ embedd` or `≈ local`.
 - **Model:** [potion-multilingual-128M](https://huggingface.co/minishlab/potion-multilingual-128M) (Model2Vec, MIT), run in pure Go: no Python, no Ollama, no server, no network. The code is mailsync's `internal/embed`, copied to `internal/embed`.
 - **Shared with mailsync:** if `mailsync index model` already downloaded it (`~/.local/state/mailsync/models/potion-multilingual-128M`), csess uses that copy. Otherwise run `csess -fetch-model` (~530 MB, pinned revision, SHA-256 checked) into `~/.local/share/csess/models`. `-model DIR` or `CSESS_MODEL` points elsewhere. Without a model csess runs keywords only.
-- **What's embedded:** one 256-dim vector per session from its title, the claude-mem summary and observation titles, then prompts (first 2,000 characters). Vectors are cached in `~/.cache/csess/vecs.gob` by text hash under the embedder's version, so only new or changed sessions are embedded (~2 ms each). Editing the vocab or switching between embedd and local changes the version and re-embeds everything once (~1–2 s). Loading happens after the TUI is up (keywords work meanwhile); with the cache it's ~15 ms warm. To pay that cost up front, run `csess -index`: it embeds every session (all days unless `-days` is given) and exits, taking ~2 s for ~460 sessions.
-- **Ranking:** keyword hits and close meaning matches are merged by reciprocal rank fusion, with meaning weighted ×2. Keyword matching is fuzzy (half the words, prefixes, typos), so a keyword hit alone is weak evidence. A session found only by meaning (marked `≈`) needs a similarity of at least 0.45 and within 0.15 of the best match; at most 30 are added.
+- **What's embedded:** one 256-dim vector for the session's summary (title, claude-mem summary and observation titles, then prompts; 2,000 characters) plus one per exchange (prompt + Claude's reply, 2,000 characters); a session's similarity is its closest vector, so a topic a long session reached late is found. ~7,200 vectors for ~520 sessions (11 MB cache). Vectors are cached in `~/.cache/csess/vecs.gob` by text hash under the embedder's version, so only new or changed sessions are embedded (~2 ms each). Editing the vocab or switching between embedd and local changes the version and re-embeds everything once (~1–2 s). Loading happens after the TUI is up (keywords work meanwhile); with the cache it's ~15 ms warm. To pay that cost up front, run `csess -index`: it embeds every session (all days unless `-days` is given) and exits, taking ~14 s the first time for ~520 sessions.
+- **Ranking:** after the exact hits above, partial keyword hits and close meaning matches are merged by reciprocal rank fusion, with meaning weighted ×2. Keyword matching is fuzzy (half the words, prefixes, typos), so a keyword hit alone is weak evidence. A session found only by meaning (marked `≈`) needs a similarity of at least 0.45 and within 0.15 of the best match; at most 30 are added.
 - **Limits:** a small static model. It knows common words and phrasing, not your own names, so `prayer times` finds sessions titled "azan" only with an embedd vocab entry for it.
 
 ## claude-mem

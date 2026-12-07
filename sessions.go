@@ -34,6 +34,8 @@ type Session struct {
 	Started    time.Time
 	Updated    time.Time
 	Prompts    []string
+	Replies    []string // Claude's text after Prompts[i], until the next prompt
+	Tools      []string // files read/edited and commands run after Prompts[i], one per line
 	LastReply  string
 
 	mem *Mem // claude-mem data (LoadMem); unexported so the gob cache skips it
@@ -55,8 +57,60 @@ type rawLine struct {
 }
 
 type block struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type  string          `json:"type"`
+	Text  string          `json:"text"`
+	Name  string          `json:"name"`  // tool_use
+	Input json.RawMessage `json:"input"` // tool_use
+}
+
+// Per exchange, what is kept for search: Claude's words in full up to
+// maxReply, and each tool target (path, command) clipped to maxToolArg.
+const (
+	maxReply   = 12000
+	maxToolArg = 300
+)
+
+// toolTargets returns what a tool_use block touched: file paths for file
+// tools, the command for Bash, the pattern for searches, the URL for fetches.
+func toolTargets(content json.RawMessage) []string {
+	content = bytes.TrimSpace(content)
+	if len(content) == 0 || content[0] != '[' {
+		return nil
+	}
+	var blocks []block
+	if json.Unmarshal(content, &blocks) != nil {
+		return nil
+	}
+	var out []string
+	for _, b := range blocks {
+		if b.Type != "tool_use" || len(b.Input) == 0 {
+			continue
+		}
+		var in struct {
+			FilePath     string `json:"file_path"`
+			NotebookPath string `json:"notebook_path"`
+			Path         string `json:"path"`
+			Command      string `json:"command"`
+			Pattern      string `json:"pattern"`
+			URL          string `json:"url"`
+		}
+		if json.Unmarshal(b.Input, &in) != nil {
+			continue
+		}
+		for _, v := range []string{in.FilePath, in.NotebookPath, in.Command, in.URL} {
+			if v = oneLine(v); v != "" {
+				out = append(out, clip(shortPath(v), maxToolArg))
+			}
+		}
+		if in.Pattern != "" {
+			p := in.Pattern
+			if in.Path != "" {
+				p += " in " + shortPath(in.Path)
+			}
+			out = append(out, clip(oneLine(p), maxToolArg))
+		}
+	}
+	return out
 }
 
 var interesting = [][]byte{
@@ -183,9 +237,30 @@ func parseSession(r io.Reader) (*Session, error) {
 						}
 						if p := cleanPrompt(text); p != "" {
 							s.Prompts = append(s.Prompts, p)
+							s.Replies = append(s.Replies, "")
+							s.Tools = append(s.Tools, "")
 						}
-					} else if t := strings.TrimSpace(text); t != "" {
+						break
+					}
+					n := len(s.Prompts) - 1
+					if t := strings.TrimSpace(text); t != "" {
 						s.LastReply = t
+						if n >= 0 && len(s.Replies[n]) < maxReply {
+							r := s.Replies[n]
+							if r != "" {
+								r += "\n"
+							}
+							s.Replies[n] = clip(r+t, maxReply)
+						}
+					}
+					if n >= 0 {
+						if ts := toolTargets(l.Message.Content); len(ts) > 0 {
+							t := s.Tools[n]
+							if t != "" {
+								t += "\n"
+							}
+							s.Tools[n] = t + strings.Join(ts, "\n")
+						}
 					}
 				}
 			}

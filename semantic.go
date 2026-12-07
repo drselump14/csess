@@ -24,15 +24,48 @@ import (
 const embedChars = 2000
 
 // maxCachedVecs bounds vecs.gob (~1 KB per vector).
-const maxCachedVecs = 20000
+const maxCachedVecs = 60000
 
-// Semantic holds one vector per session.
+// Semantic holds a session's vectors: [0] its summary (embedText), then one
+// per exchange (turnText), so a topic a long session got to late is found.
 type Semantic struct {
 	embed   func(string) []float32 // query embedding (a fake in tests); nil result = skip
 	close   func() error
 	backend string // embedder version, e.g. "potion-…@ab12+cd34" (embedd) or "local:…"
-	vecs    map[*Session][]float32
-	fresh   int // sessions embedded by this load (not from the cache)
+	vecs    map[*Session][][]float32
+	fresh   int // texts embedded by this load (not from the cache)
+
+	lastQ string // query() cache: the UI asks for one query many times
+	lastV []float32
+}
+
+// best is s's closest vector to qv: its cosine and which (0 = the summary,
+// i = exchange i). ok is false when s has no vectors.
+func (sem *Semantic) best(s *Session, qv []float32) (cos float32, chunk int, ok bool) {
+	for i, v := range sem.vecs[s] {
+		if c := dot(qv, v); !ok || c > cos {
+			cos, chunk, ok = c, i, true
+		}
+	}
+	return cos, chunk, ok
+}
+
+// turnText is what exchange i means: the prompt, then Claude's reply.
+func turnText(s *Session, i int) string {
+	t := s.Prompts[i]
+	if i < len(s.Replies) && s.Replies[i] != "" {
+		t += "\n" + s.Replies[i]
+	}
+	return clip(t, embedChars)
+}
+
+// chunkTexts is every text embedded for s, in vecs order.
+func chunkTexts(s *Session) []string {
+	out := []string{embedText(s)}
+	for i := range s.Prompts {
+		out = append(out, turnText(s, i))
+	}
+	return out
 }
 
 // defaultModelDir: $CSESS_MODEL, else mailsync's model if installed, else
@@ -155,7 +188,7 @@ func LoadSemantic(sock, modelDir, cachePath string, ss []*Session) (*Semantic, e
 		cache.Vecs = map[string][]float32{}
 	}
 
-	sem := &Semantic{close: e.close, backend: e.version(), vecs: make(map[*Session][]float32, len(ss))}
+	sem := &Semantic{close: e.close, backend: e.version(), vecs: make(map[*Session][][]float32, len(ss))}
 	sem.embed = func(q string) []float32 {
 		vs, err := e.embedBatch([]string{q})
 		if err != nil || len(vs) != 1 {
@@ -163,36 +196,47 @@ func LoadSemantic(sock, modelDir, cachePath string, ss []*Session) (*Semantic, e
 		}
 		return vs[0]
 	}
-	used := make(map[string][]float32, len(ss))
-	keys := make([]string, len(ss))
-	var todo []int
-	for i, s := range ss {
-		keys[i] = textKey(embedText(s))
-		if v, ok := cache.Vecs[keys[i]]; ok {
-			used[keys[i]] = v
-			sem.vecs[s] = v
-		} else {
-			todo = append(todo, i)
-		}
+	used := map[string][]float32{}
+	type ref struct {
+		s, c int // session, chunk
+		k    string
 	}
-	sem.fresh = len(todo)
-	for len(todo) > 0 {
-		n := min(len(todo), 512)
-		texts := make([]string, n)
-		for j, i := range todo[:n] {
-			texts[j] = embedText(ss[i])
+	var todo []ref
+	var todoText []string
+	queued := map[string]bool{}
+	for i, s := range ss {
+		texts := chunkTexts(s)
+		vs := make([][]float32, len(texts))
+		for c, t := range texts {
+			k := textKey(t)
+			if v, ok := cache.Vecs[k]; ok {
+				used[k] = v
+				vs[c] = v
+				continue
+			}
+			todo = append(todo, ref{i, c, k})
+			if !queued[k] {
+				queued[k] = true
+				todoText = append(todoText, t)
+			}
 		}
-		vs, err := e.embedBatch(texts)
+		sem.vecs[s] = vs
+	}
+	sem.fresh = len(todoText)
+	for start := 0; start < len(todoText); start += 512 {
+		batch := todoText[start:min(len(todoText), start+512)]
+		vs, err := e.embedBatch(batch)
 		if err != nil {
 			e.close()
 			return nil, err
 		}
-		for j, i := range todo[:n] {
-			used[keys[i]] = vs[j]
-			sem.vecs[ss[i]] = vs[j]
+		for j, t := range batch {
+			used[textKey(t)] = vs[j]
 		}
 		changed = true
-		todo = todo[n:]
+	}
+	for _, r := range todo {
+		sem.vecs[ss[r.s]][r.c] = used[r.k]
 	}
 	// keep vectors of sessions outside this run's -days/-profiles window
 	for k, v := range cache.Vecs {
@@ -227,14 +271,19 @@ func (sem *Semantic) Close() {
 	}
 }
 
-// query embeds q; nil when no known token (nothing to compare).
+// query embeds q; nil when no known token (nothing to compare). The last
+// query is cached; call it from one goroutine (the UI's).
 func (sem *Semantic) query(q string) []float32 {
+	if q == sem.lastQ && sem.lastV != nil {
+		return sem.lastV
+	}
 	v := sem.embed(q)
 	if len(v) == 0 {
 		return nil
 	}
 	for _, x := range v {
 		if x != 0 {
+			sem.lastQ, sem.lastV = q, v
 			return v
 		}
 	}

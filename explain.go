@@ -55,9 +55,11 @@ func headline(req string) string {
 
 // Hit is one place in a session where query terms occur.
 type Hit struct {
-	Field string   // "title", "prompt 3", "summary", "obs", ...
+	Field string   // "title", "prompt 3", "reply 3", "tool 3", "mem request", ...
+	Turn  int      // the exchange it is in (1-based), 0 = not in one
 	Text  string   // field text, whitespace collapsed
 	Spans [][2]int // rune ranges of the matched tokens
+	spanQ []int    // which query term each span matched
 	terms uint64   // which query terms matched (bit per term)
 	score float64
 }
@@ -103,24 +105,10 @@ func (x *Explainer) Hits(s *Session) []Hit {
 		return hs
 	}
 	var hs []Hit
+	turn := 0
 	add := func(field, text string, w float64) {
-		text = oneLine(text)
-		if text == "" {
-			return
-		}
-		h := Hit{Field: field, Text: text}
-		for _, tk := range tokenSpans(text) {
-			for qi, ex := range x.exp {
-				if f, ok := ex[tk.t]; ok {
-					h.Spans = append(h.Spans, [2]int{tk.a, tk.b})
-					if h.terms&(1<<qi) == 0 {
-						h.score += f
-					}
-					h.terms |= 1 << qi
-				}
-			}
-		}
-		if h.terms != 0 {
+		if h, ok := x.Match(text); ok {
+			h.Field, h.Turn = field, turn
 			h.score = float64(bits.OnesCount64(h.terms))*10 + h.score + w
 			hs = append(hs, h)
 		}
@@ -146,11 +134,104 @@ func (x *Explainer) Hits(s *Session) []Hit {
 		}
 	}
 	for i := len(s.Prompts) - 1; i >= 0; i-- {
+		turn = i + 1
 		add(fmt.Sprintf("prompt %d", i+1), s.Prompts[i], wPrompt)
+		if i < len(s.Replies) {
+			add(fmt.Sprintf("reply %d", i+1), s.Replies[i], wReply)
+		}
+		if i < len(s.Tools) {
+			for _, t := range strings.Split(s.Tools[i], "\n") {
+				add(fmt.Sprintf("tool %d", i+1), t, wTool)
+			}
+		}
 	}
 	sort.SliceStable(hs, func(a, b int) bool { return hs[a].score > hs[b].score })
 	x.cache[s] = hs
 	return hs
+}
+
+// Match finds the query's terms in text (whitespace collapsed); ok is
+// false when none occur. A nil Explainer matches nothing.
+func (x *Explainer) Match(text string) (h Hit, ok bool) {
+	h.Text = oneLine(text)
+	if x == nil || h.Text == "" {
+		return h, false
+	}
+	for _, tk := range tokenSpans(h.Text) {
+		for qi, ex := range x.exp {
+			if f, ok := ex[tk.t]; ok {
+				h.Spans = append(h.Spans, [2]int{tk.a, tk.b})
+				h.spanQ = append(h.spanQ, qi)
+				if h.terms&(1<<qi) == 0 {
+					h.score += f
+				}
+				h.terms |= 1 << qi
+			}
+		}
+	}
+	return h, h.terms != 0
+}
+
+// Words is how many distinct query words h contains.
+func (h Hit) Words() int { return bits.OnesCount64(h.terms) }
+
+// densest is the rune offset of the span that starts the n-rune window
+// holding the most distinct query words (earliest on ties); -1 without spans.
+func (h Hit) densest(n int) int {
+	best, bestN := -1, 0
+	for i, sp := range h.Spans {
+		var seen uint64
+		for j := i; j < len(h.Spans) && h.Spans[j][0] < sp[0]+n; j++ {
+			if j < len(h.spanQ) {
+				seen |= 1 << h.spanQ[j]
+			}
+		}
+		if c := bits.OnesCount64(seen); c > bestN {
+			best, bestN = sp[0], c
+		}
+	}
+	return best
+}
+
+// excerpt is about n runes of h.Text around its densest cluster of matches
+// (from the start when none), matched tokens in hl, for wrapping over several lines.
+func excerpt(h Hit, n int, hl, base lipgloss.Style) string {
+	r := []rune(h.Text)
+	mark := make([]bool, len(r))
+	for _, sp := range h.Spans {
+		for i := sp[0]; i < sp[1] && i < len(r); i++ {
+			mark[i] = true
+		}
+	}
+	first := h.densest(n / 2)
+	start := 0
+	if first > n/4 {
+		start = first - n/4
+		for k := 0; k < 12 && start > 0 && r[start-1] != ' '; k++ {
+			start--
+		}
+	}
+	end := min(len(r), start+n)
+	var b strings.Builder
+	if start > 0 {
+		b.WriteString(base.Render("…"))
+	}
+	for i := start; i < end; {
+		j := i
+		for j < end && mark[j] == mark[i] {
+			j++
+		}
+		st := base
+		if mark[i] {
+			st = hl
+		}
+		b.WriteString(st.Render(string(r[i:j])))
+		i = j
+	}
+	if end < len(r) {
+		b.WriteString(base.Render("…"))
+	}
+	return b.String()
 }
 
 // snippet renders h.Text as at most width cells around its first match,

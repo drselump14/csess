@@ -99,3 +99,34 @@ func TestEngineSearch(t *testing.T) {
 		t.Errorf("no match: %s", got)
 	}
 }
+
+func TestExchangeUnits(t *testing.T) {
+	now := time.Now()
+	// long session: the words appear, but in different exchanges
+	scattered := &Session{ID: "s", Title: "misc", Updated: now,
+		Prompts: []string{"check logs", "tune things", "other"},
+		Replies: []string{"ran it with --num 3000", "now in parallel mode", "ollama is installed"}}
+	// the words together, in Claude's reply and a command it ran
+	exact := &Session{ID: "e", Title: "bazzite setup", Updated: now.Add(-48 * time.Hour),
+		Prompts: []string{"serve 4 at once"},
+		Replies: []string{"Set OLLAMA_NUM_PARALLEL=4 in the service."},
+		Tools:   []string{"systemctl edit ollama"}}
+	e := NewEngine([]*Session{scattered, exact})
+	r := e.Search("OLLAMA_NUM_PARALLEL", now)
+	if len(r) == 0 || r[0] != exact {
+		t.Fatalf("exact identifier should rank first: %v", titles(r))
+	}
+	if e.BestTurn(exact) != 1 {
+		t.Errorf("best turn = %d, want 1", e.BestTurn(exact))
+	}
+	// commands Claude ran are searchable
+	if r := e.Search("systemctl", now); len(r) != 1 || r[0] != exact {
+		t.Errorf("tool search = %v", titles(r))
+	}
+	// adjacency: "parallel mode" typed in order beats the same words apart
+	apart := &Session{ID: "a", Title: "x", Updated: now, Prompts: []string{"p"}, Replies: []string{"mode is set; parallel later"}}
+	e = NewEngine([]*Session{apart, scattered})
+	if r := e.Search("parallel mode", now); len(r) < 2 || r[0] != scattered {
+		t.Errorf("phrase order = %v", titles(r))
+	}
+}

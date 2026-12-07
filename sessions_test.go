@@ -26,7 +26,7 @@ func TestCleanPrompt(t *testing.T) {
 
 const sample = `{"type":"permission-mode","permissionMode":"auto","sessionId":"abc"}
 {"type":"user","isSidechain":false,"cwd":"/tmp/proj","gitBranch":"main","timestamp":"2026-11-23T05:00:00.000Z","message":{"role":"user","content":"build a tui"}}
-{"type":"assistant","isSidechain":false,"cwd":"/tmp/proj","timestamp":"2026-11-23T05:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"on it"},{"type":"tool_use","name":"Bash","input":{}}]}}
+{"type":"assistant","isSidechain":false,"cwd":"/tmp/proj","timestamp":"2026-11-23T05:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"on it"},{"type":"tool_use","name":"Bash","input":{"command":"go mod init tui"}},{"type":"tool_use","name":"Edit","input":{"file_path":"/tmp/proj/main.go"}}]}}
 {"type":"user","isSidechain":false,"cwd":"/tmp/proj","timestamp":"2026-11-23T05:00:06.000Z","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}
 {"type":"user","isMeta":true,"cwd":"/tmp/proj","timestamp":"2026-11-23T05:00:07.000Z","message":{"role":"user","content":"Caveat: meta"}}
 {"type":"user","isSidechain":true,"cwd":"/tmp/proj","timestamp":"2026-11-23T05:00:08.000Z","message":{"role":"user","content":"sidechain prompt"}}
@@ -47,6 +47,12 @@ func TestParseSession(t *testing.T) {
 	}
 	if got := strings.Join(s.Prompts, "|"); got != "build a tui|add search" {
 		t.Errorf("prompts = %q", got)
+	}
+	if got := strings.Join(s.Replies, "|"); got != "on it|done, search works" {
+		t.Errorf("replies = %q", got)
+	}
+	if s.Tools[0] != "go mod init tui\n/tmp/proj/main.go" || s.Tools[1] != "" {
+		t.Errorf("tools = %q", s.Tools)
 	}
 	if s.LastReply != "done, search works" {
 		t.Errorf("last reply = %q", s.LastReply)
