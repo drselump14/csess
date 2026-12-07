@@ -130,3 +130,28 @@ func TestExchangeUnits(t *testing.T) {
 		t.Errorf("phrase order = %v", titles(r))
 	}
 }
+
+func TestFieldOrder(t *testing.T) {
+	now := time.Now()
+	// content mentions the word many times, and is newest
+	content := &Session{ID: "c", Title: "misc work", CWD: "/u/repos/other", Updated: now,
+		Prompts: []string{"humidifier humidifier humidifier"}, Replies: []string{"humidifier advice"}}
+	folder := &Session{ID: "f", Title: "sensors", CWD: "/u/repos/humidifier", Updated: now.Add(-72 * time.Hour),
+		Prompts: []string{"read the sensor"}}
+	name := &Session{ID: "n", Title: "Humidifier placement", CWD: "/u/repos/home", Updated: now.Add(-240 * time.Hour),
+		Prompts: []string{"where to put it"}}
+	e := NewEngine([]*Session{content, folder, name})
+	if r := e.Search("humidifier", now); len(r) != 3 || r[0] != name || r[1] != folder || r[2] != content {
+		t.Errorf("order = %v, want name, folder, content", titles(r))
+	}
+
+	// a perfect hit can combine fields: folder "csess" + one exchange
+	inDir := &Session{ID: "d", Title: "search work", CWD: "/u/repos/csess", Updated: now.Add(-96 * time.Hour),
+		Prompts: []string{"misc", "split sessions into topics named by bazzite"}}
+	elsewhere := &Session{ID: "x", Title: "notes", CWD: "/u/repos/mailsync", Updated: now,
+		Prompts: []string{"bazzite topics", "csess"}}
+	e = NewEngine([]*Session{elsewhere, inDir})
+	if r := e.Search("csess topics bazzite", now); len(r) == 0 || r[0] != inDir {
+		t.Errorf("folder + exchange = %v, want search work first", titles(r))
+	}
+}

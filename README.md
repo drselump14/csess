@@ -63,7 +63,7 @@ The TUI draws on stderr, so `csess -print | pbcopy` works.
 
 ## Pins and names
 
-Pinned sessions (📌) come first: newest pin first when the search is empty, and ahead of other hits (in relevance order) when searching. They have their own tab filter, and are loaded even when older than `-days`. Pins live in `~/.local/state/csess/pins.json` (`CSESS_PINS` overrides).
+Pinned sessions (📌) come first: newest pin first when the search is empty, and, when searching, ahead of other hits in their group: pinned perfect hits, other perfect hits, pinned partial hits, the rest. So a pinned session matching some of the words doesn't bury one matching all of them. They have their own tab filter, and are loaded even when older than `-days`. Pins live in `~/.local/state/csess/pins.json` (`CSESS_PINS` overrides).
 
     csess pin [-title T] SESSION_ID   # pin, optionally renaming
     csess unpin SESSION_ID
@@ -96,7 +96,7 @@ Local, no network, ~3–12 ms per keystroke (only topic titles use the LLM, see 
 
 BM25 runs over **passages**, not whole sessions: per session one unit for its title, dir/branch/profile/id and claude-mem notes, and one unit per exchange (your prompt, Claude's reply, the files and commands it used). Weights: title ×3, dir/branch/profile/id and claude-mem summaries ×1.5, prompts and observation titles ×1, commands/files ×0.8, replies ×0.6, observation facts ×0.5. A session scores by its best unit (plus a little for its other matching units), so words that occur together in one exchange beat the same words spread over a long session. Query words typed next to each other score extra where they're adjacent in the text (checked in the top 150 units), so `OLLAMA_NUM_PARALLEL` or `launchctl kickstart` find the exact line. Mild boost for recent sessions.
 
-Sessions with one unit holding **every** query word come first, by keyword score; meaning only nudges them (as mailsync learned, meaning mustn't bury an exact hit). Partial matches and meaning-only matches follow, fused as below.
+**Perfect hits** come first: rows where the name, the folder and one exchange together hold **every** query word, so `csess topics bazzite` finds the exchange about topics and bazzite in the `csess` folder. Among them, the order is **name, then folder, then content**: more query words in the name first (the row's title, a topic's title, the `/rename` or ai-title), then more in the folder (the dir's last two parts, e.g. `my-project/csess`), then keyword score, which meaning only nudges (as mailsync learned, meaning mustn't bury an exact hit). Partial matches and meaning-only matches follow, fused as below.
 
 - Words don't all have to match: sessions matching more of them rank higher; at least half must match.
 - Prefixes match (`auth` → `authentication`); one typo is forgiven on words of 5+ letters (`terrafrom`).

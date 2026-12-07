@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -112,6 +113,7 @@ func (m *model) refilter() {
 	want := m.profiles[m.pf]
 	m.shown = m.shown[:0]
 	var src []Row
+	perfect := 0
 	m.byMeaning, m.explain = nil, nil
 	if m.engine == nil { // still indexing: the list in time order, unsearched
 		for _, s := range m.all {
@@ -119,10 +121,17 @@ func (m *model) refilter() {
 		}
 	} else {
 		src, m.byMeaning = m.engine.Rows(q, time.Now(), m.sem)
+		perfect = m.engine.Perfect()
 		m.explain = m.engine.Explainer(q)
 	}
 	empty := strings.TrimSpace(q) == ""
-	src = pinnedRowsFirst(src, m.pins, empty)
+	if k := perfect; k > 0 && k <= len(src) {
+		// pins lead within their group: a pinned partial hit must not
+		// bury a row that matches every word
+		src = append(pinnedRowsFirst(slices.Clone(src[:k]), m.pins, false), pinnedRowsFirst(src[k:], m.pins, false)...)
+	} else {
+		src = pinnedRowsFirst(src, m.pins, empty)
+	}
 	for _, r := range src {
 		_, pinned := m.pins[r.S.ID]
 		if empty && !pinned && r.S.Updated.Before(m.since) {

@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"math/bits"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -30,6 +31,7 @@ type Engine struct {
 	vocab []string             // sorted, for prefix and typo expansion
 
 	lastTurn map[Row]int // Rows' best exchange per row (1-based, 0 = meta)
+	perfect  int         // how many of Rows' last result lead as perfect hits
 }
 
 type unit struct{ sess, turn int } // turn 0 = the meta unit
@@ -289,9 +291,10 @@ func (e *Engine) Hybrid(query string, now time.Time, sem *Semantic) (out []*Sess
 // Rows ranks the topics of sessions (a session without topics is one row)
 // for query, by keywords and (sem non-nil) meaning:
 //
-//  1. Rows where one exchange holds every query word come first, by keyword
-//     score; closeness in meaning only nudges them (as mailsync learned:
-//     meaning must not bury an exact hit).
+//  1. Rows whose name, folder and one exchange together hold every query
+//     word come first: more words in the name first, then in the folder,
+//     then keyword score, which closeness in meaning only nudges (as
+//     mailsync learned: meaning must not bury an exact hit).
 //  2. Then rows matching some of the words, and close meaning matches, by
 //     reciprocal rank fusion of the keyword and meaning rankings.
 //
@@ -299,7 +302,7 @@ func (e *Engine) Hybrid(query string, now time.Time, sem *Semantic) (out []*Sess
 // An empty query (after time words) lists whole sessions in their order.
 // Rows found only by meaning are also returned in byMeaning.
 func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, byMeaning map[Row]bool) {
-	e.lastTurn = map[Row]int{}
+	e.lastTurn, e.perfect = map[Row]int{}, 0
 	terms, from, to := parseQuery(query, now)
 	inRange := func(s *Session) bool {
 		if from.IsZero() {
@@ -330,9 +333,11 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 	}
 	uScore := map[int]float64{}
 	uHit := map[int]uint64{}
+	exps := make([]map[string]float64, len(terms))
 	for qi, qt := range terms {
 		best := map[int]float64{} // best expansion per unit, so variants don't stack
-		for term, f := range e.expand(qt) {
+		exps[qi] = e.expand(qt)
+		for term, f := range exps[qi] {
 			ps := e.post[term]
 			w := f * idf(len(ps))
 			for _, p := range ps {
@@ -353,6 +358,7 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 		turn      int
 		hit       uint64
 		full      bool
+		masks     []uint64 // query words held by each matching unit
 	}
 	rowAgg := map[Row]*agg{}
 	addTo := func(r Row, v float64, hit uint64, turn int, full bool) {
@@ -363,6 +369,7 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 		}
 		a.sum += v
 		a.hit |= hit
+		a.masks = append(a.masks, hit)
 		if v > a.best {
 			a.best, a.turn = v, turn
 		}
@@ -399,27 +406,82 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 				a := rowAgg[into]
 				a.sum += v
 				a.hit |= uHit[u]
+				a.masks = append(a.masks, uHit[u])
 				continue
 			}
 			addTo(into, v, uHit[u], 0, cov == 1)
 		}
 	}
 
+	// the row's name and folder: words found there rank it first (name,
+	// then folder, then content), and they count toward a perfect hit
+	// together with one exchange, so "csess topics bazzite" finds the
+	// exchange about topics and bazzite in the csess folder
+	all := uint64(1)<<len(terms) - 1
+	bitsOf := func(text string) (b uint64) {
+		scanTokens(text, func(tok []byte, _, _ int) {
+			t := string(tok)
+			for i, qt := range terms {
+				if b>>i&1 == 0 {
+					if _, ok := exps[i][t]; ok || t == qt || len(qt) >= 3 && strings.HasPrefix(t, qt) {
+						b |= 1 << i
+					}
+				}
+			}
+		})
+		return b
+	}
+	type fields struct{ name, dir uint64 }
+	fh := map[Row]fields{}
+	for _, s := range e.docs {
+		dir := bitsOf(folderName(s.CWD))
+		sessName := uint64(0)
+		if s.Named || len(s.topics) == 0 {
+			sessName = bitsOf(s.Title) // a /rename title names every topic
+		}
+		rows := []Row{{s, -1}}
+		for t := range s.topics {
+			rows = append(rows, Row{s, t})
+		}
+		if len(s.topics) > 0 {
+			rows = rows[1:]
+			if rowAgg[Row{s, -1}] != nil {
+				rows = append(rows, Row{s, -1})
+			}
+		}
+		for _, r := range rows {
+			name := sessName | bitsOf(r.Title())
+			if rowAgg[r] == nil {
+				if name == 0 {
+					continue
+				}
+				rowAgg[r] = &agg{} // named after the query, its text aside
+			}
+			fh[r] = fields{name, dir}
+		}
+	}
+
 	need := (len(terms) + 1) / 2
 	type ranked struct {
-		r     Row
-		score float64
-		full  bool
+		r         Row
+		score     float64
+		full      bool
+		name, dir int
 	}
 	var rs []ranked
 	for r, a := range rowAgg {
-		if bits.OnesCount64(a.hit) < need || !inRange(r.S) {
+		f := fh[r]
+		if bits.OnesCount64(a.hit|f.name|f.dir) < need || !inRange(r.S) {
 			continue
+		}
+		full := a.full || f.name|f.dir == all
+		for _, m := range a.masks {
+			full = full || m|f.name|f.dir == all
 		}
 		sc := a.best + min(fOther*(a.sum-a.best), sumCap*a.best)
 		age := now.Sub(r.S.Updated).Hours() / 24
 		sc *= 1 + 0.3*math.Exp(-max(age, 0)/30)
-		rs = append(rs, ranked{r, sc, a.full})
+		rs = append(rs, ranked{r, sc, full, bits.OnesCount64(f.name), bits.OnesCount64(f.dir &^ f.name)})
 		e.lastTurn[r] = a.turn
 	}
 	sort.Slice(rs, func(a, b int) bool {
@@ -457,7 +519,9 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 		semRank[x.r], semCos[x.r] = i, x.cos
 	}
 
-	// 1. every word in one exchange: keyword order, nudged by meaning
+	// 1. every word in the name, folder and one exchange together: more
+	// words in the name first, then in the folder, then keyword order
+	// nudged by meaning
 	var exact, partial []ranked
 	for _, r := range rs {
 		if r.full {
@@ -473,8 +537,17 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 				exact[i].score *= 1 + semTie*float64(max(0, min(1, (c-semMin)/(top-semMin))))
 			}
 		}
-		sort.SliceStable(exact, func(a, b int) bool { return exact[a].score > exact[b].score })
 	}
+	sort.SliceStable(exact, func(a, b int) bool {
+		x, y := exact[a], exact[b]
+		if x.name != y.name {
+			return x.name > y.name
+		}
+		if x.dir != y.dir {
+			return x.dir > y.dir
+		}
+		return x.score > y.score
+	})
 	perSess := map[*Session]int{}
 	emit := func(r Row) {
 		if perSess[r.S] < maxTopics {
@@ -485,6 +558,7 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 	for _, r := range exact {
 		emit(r.r)
 	}
+	e.perfect = len(out)
 	if qv == nil {
 		for _, r := range partial {
 			emit(r.r)
@@ -777,3 +851,14 @@ func parseQuery(q string, now time.Time) (terms []string, from, to time.Time) {
 	}
 	return terms, from, to
 }
+
+// folderName is the part of a session's dir that names it: the last two
+// path elements ("my-project/csess"), not "Users" or "repos".
+func folderName(cwd string) string {
+	parent, base := filepath.Split(filepath.Clean(cwd))
+	return filepath.Base(parent) + "/" + base
+}
+
+// Perfect is how many rows of the last Rows result are perfect hits
+// (every query word in the name, folder and one exchange); they lead it.
+func (e *Engine) Perfect() int { return e.perfect }
