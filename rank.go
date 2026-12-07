@@ -29,7 +29,7 @@ type Engine struct {
 	post  map[string][]posting // term → units
 	vocab []string             // sorted, for prefix and typo expansion
 
-	lastTurn map[*Session]int // Hybrid's best exchange per session (1-based, 0 = meta)
+	lastTurn map[Row]int // Rows' best exchange per row (1-based, 0 = meta)
 }
 
 type unit struct{ sess, turn int } // turn 0 = the meta unit
@@ -245,13 +245,13 @@ func (e *Engine) Search(query string, now time.Time) []*Session {
 	return out
 }
 
-// BestTurn is the exchange (1-based; 0 = title/notes) that made s match the
-// last Hybrid query.
-func (e *Engine) BestTurn(s *Session) int {
+// BestTurn is the exchange (1-based; 0 = title/notes) that made r match
+// the last query.
+func (e *Engine) BestTurn(r Row) int {
 	if e == nil {
 		return 0
 	}
-	return e.lastTurn[s]
+	return e.lastTurn[r]
 }
 
 // Semantic tuning (as in mailsync): a session found only by meaning needs a
@@ -260,23 +260,46 @@ func (e *Engine) BestTurn(s *Session) int {
 const (
 	semMin    = 0.45
 	semBand   = 0.15
-	semExtras = 30   // most meaning-only sessions appended
+	semExtras = 30   // most meaning-only rows appended
 	rrfK      = 10.0 // small: a few hundred sessions, top ranks should dominate
 	semWeight = 2.0  // meaning outweighs fuzzy keyword hits in the fusion
 	semTie    = 0.2  // at most this much boost from meaning for exact hits
+	maxTopics = 3    // most rows (topics) one session gets in the results
 )
 
-// Hybrid ranks sessions for query, by keywords and (sem non-nil) meaning:
+// Hybrid is Rows reduced to sessions (each once, at its best row).
+func (e *Engine) Hybrid(query string, now time.Time, sem *Semantic) (out []*Session, byMeaning map[*Session]bool) {
+	rows, bm := e.Rows(query, now, sem)
+	seen := map[*Session]bool{}
+	for _, r := range rows {
+		if !seen[r.S] {
+			seen[r.S] = true
+			out = append(out, r.S)
+		}
+	}
+	if bm != nil {
+		byMeaning = map[*Session]bool{}
+		for r := range bm {
+			byMeaning[r.S] = true
+		}
+	}
+	return out, byMeaning
+}
+
+// Rows ranks the topics of sessions (a session without topics is one row)
+// for query, by keywords and (sem non-nil) meaning:
 //
-//  1. Sessions where one unit holds every query word come first, by keyword
+//  1. Rows where one exchange holds every query word come first, by keyword
 //     score; closeness in meaning only nudges them (as mailsync learned:
 //     meaning must not bury an exact hit).
-//  2. Then sessions matching some of the words, and close meaning matches,
-//     by reciprocal rank fusion of the keyword and meaning rankings.
+//  2. Then rows matching some of the words, and close meaning matches, by
+//     reciprocal rank fusion of the keyword and meaning rankings.
 //
-// Sessions found only by meaning are also returned in byMeaning.
-func (e *Engine) Hybrid(query string, now time.Time, sem *Semantic) (out []*Session, byMeaning map[*Session]bool) {
-	e.lastTurn = map[*Session]int{}
+// A session's title and notes (its meta unit) count toward its best topic.
+// An empty query (after time words) lists whole sessions in their order.
+// Rows found only by meaning are also returned in byMeaning.
+func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, byMeaning map[Row]bool) {
+	e.lastTurn = map[Row]int{}
 	terms, from, to := parseQuery(query, now)
 	inRange := func(s *Session) bool {
 		if from.IsZero() {
@@ -291,7 +314,7 @@ func (e *Engine) Hybrid(query string, now time.Time, sem *Semantic) (out []*Sess
 	if len(terms) == 0 {
 		for _, s := range e.docs {
 			if inRange(s) {
-				out = append(out, s)
+				out = append(out, Row{s, -1})
 			}
 		}
 		return out, nil
@@ -331,75 +354,110 @@ func (e *Engine) Hybrid(query string, now time.Time, sem *Semantic) (out []*Sess
 		hit       uint64
 		full      bool
 	}
-	bySess := map[int]*agg{}
-	for u, sc := range uScore {
-		cov := float64(bits.OnesCount64(uHit[u])) / float64(len(terms))
-		v := sc * cov * cov
-		a := bySess[e.units[u].sess]
+	rowAgg := map[Row]*agg{}
+	addTo := func(r Row, v float64, hit uint64, turn int, full bool) {
+		a := rowAgg[r]
 		if a == nil {
 			a = &agg{}
-			bySess[e.units[u].sess] = a
+			rowAgg[r] = a
 		}
 		a.sum += v
-		a.hit |= uHit[u]
+		a.hit |= hit
 		if v > a.best {
-			a.best, a.turn = v, e.units[u].turn
+			a.best, a.turn = v, turn
 		}
-		a.full = a.full || cov == 1
+		a.full = a.full || full
+	}
+	metas := map[*Session][]int{} // meta units, folded in below
+	for u, sc := range uScore {
+		un := e.units[u]
+		s := e.docs[un.sess]
+		if un.turn == 0 && len(s.topics) > 0 {
+			metas[s] = append(metas[s], u)
+			continue
+		}
+		cov := float64(bits.OnesCount64(uHit[u])) / float64(len(terms))
+		addTo(Row{s, s.topicOf(un.turn)}, sc*cov*cov, uHit[u], un.turn, cov == 1)
+	}
+	for s, us := range metas {
+		// a multi-topic session's title/notes go to its best topic, or
+		// stand as the whole session when no topic matched
+		var into Row
+		found := false
+		for t := range s.topics {
+			if a := rowAgg[Row{s, t}]; a != nil && (!found || a.best > rowAgg[into].best) {
+				into, found = Row{s, t}, true
+			}
+		}
+		if !found {
+			into = Row{s, -1}
+		}
+		for _, u := range us {
+			cov := float64(bits.OnesCount64(uHit[u])) / float64(len(terms))
+			v := uScore[u] * cov * cov
+			if found { // supporting evidence, not the topic's own text
+				a := rowAgg[into]
+				a.sum += v
+				a.hit |= uHit[u]
+				continue
+			}
+			addTo(into, v, uHit[u], 0, cov == 1)
+		}
 	}
 
 	need := (len(terms) + 1) / 2
 	type ranked struct {
-		s     *Session
+		r     Row
 		score float64
 		full  bool
 	}
 	var rs []ranked
-	for d, a := range bySess {
-		s := e.docs[d]
-		if bits.OnesCount64(a.hit) < need || !inRange(s) {
+	for r, a := range rowAgg {
+		if bits.OnesCount64(a.hit) < need || !inRange(r.S) {
 			continue
 		}
 		sc := a.best + min(fOther*(a.sum-a.best), sumCap*a.best)
-		age := now.Sub(s.Updated).Hours() / 24
+		age := now.Sub(r.S.Updated).Hours() / 24
 		sc *= 1 + 0.3*math.Exp(-max(age, 0)/30)
-		rs = append(rs, ranked{s, sc, a.full})
-		e.lastTurn[s] = a.turn
+		rs = append(rs, ranked{r, sc, a.full})
+		e.lastTurn[r] = a.turn
 	}
-	byScore := func(a, b int) bool {
+	sort.Slice(rs, func(a, b int) bool {
 		if rs[a].score != rs[b].score {
 			return rs[a].score > rs[b].score
 		}
-		return rs[a].s.Updated.After(rs[b].s.Updated)
-	}
-	sort.Slice(rs, byScore)
+		return rs[a].r.S.Updated.After(rs[b].r.S.Updated)
+	})
 
-	// meaning: every session's closest unit to the query
+	// meaning: every row's closest exchange (or summary) to the query
 	var qv []float32
 	if sem != nil {
 		qv = sem.query(strings.Join(terms, " "))
 	}
 	type simil struct {
-		s    *Session
+		r    Row
 		cos  float32
 		turn int
 	}
 	var sims []simil
 	if qv != nil {
 		for _, s := range e.docs {
-			if cos, c, ok := sem.best(s, qv); ok && inRange(s) {
-				sims = append(sims, simil{s, cos, c})
+			if !inRange(s) {
+				continue
+			}
+			for _, x := range sem.rowsBest(s, qv) {
+				sims = append(sims, simil{Row{s, x.topic}, x.cos, x.turn})
 			}
 		}
 		sort.SliceStable(sims, func(a, b int) bool { return sims[a].cos > sims[b].cos })
 	}
-	semRank := make(map[*Session]int, len(sims))
-	semCos := make(map[*Session]float32, len(sims))
+	semRank := make(map[Row]int, len(sims))
+	semCos := make(map[Row]float32, len(sims))
 	for i, x := range sims {
-		semRank[x.s], semCos[x.s] = i, x.cos
+		semRank[x.r], semCos[x.r] = i, x.cos
 	}
 
-	// 1. every word in one unit: keyword order, nudged by meaning
+	// 1. every word in one exchange: keyword order, nudged by meaning
 	var exact, partial []ranked
 	for _, r := range rs {
 		if r.full {
@@ -411,61 +469,74 @@ func (e *Engine) Hybrid(query string, now time.Time, sem *Semantic) (out []*Sess
 	if len(sims) > 0 {
 		top := sims[0].cos
 		for i := range exact {
-			if c, ok := semCos[exact[i].s]; ok && top > semMin {
+			if c, ok := semCos[exact[i].r]; ok && top > semMin {
 				exact[i].score *= 1 + semTie*float64(max(0, min(1, (c-semMin)/(top-semMin))))
 			}
 		}
 		sort.SliceStable(exact, func(a, b int) bool { return exact[a].score > exact[b].score })
 	}
+	perSess := map[*Session]int{}
+	emit := func(r Row) {
+		if perSess[r.S] < maxTopics {
+			perSess[r.S]++
+			out = append(out, r)
+		}
+	}
 	for _, r := range exact {
-		out = append(out, r.s)
+		emit(r.r)
 	}
 	if qv == nil {
 		for _, r := range partial {
-			out = append(out, r.s)
+			emit(r.r)
 		}
 		return out, nil
 	}
 
 	// 2. partial keyword hits and close meaning matches, fused
-	cand := make(map[*Session]float64, len(partial))
+	cand := make(map[Row]float64, len(partial))
 	for i, r := range partial {
-		cand[r.s] = 1 / (rrfK + float64(i))
+		cand[r.r] = 1 / (rrfK + float64(i))
 	}
-	inExact := make(map[*Session]bool, len(exact))
+	inExact := make(map[Row]bool, len(exact))
 	for _, r := range exact {
-		inExact[r.s] = true
+		inExact[r.r] = true
 	}
-	byMeaning = map[*Session]bool{}
+	byMeaning = map[Row]bool{}
 	if len(sims) > 0 {
 		floor := max(float32(semMin), sims[0].cos-semBand)
 		for _, x := range sims {
 			if x.cos < floor || len(byMeaning) == semExtras {
 				break
 			}
-			if _, kw := cand[x.s]; !kw && !inExact[x.s] {
-				cand[x.s] = 0
-				byMeaning[x.s] = true
-				e.lastTurn[x.s] = x.turn
+			if _, kw := cand[x.r]; !kw && !inExact[x.r] {
+				cand[x.r] = 0
+				byMeaning[x.r] = true
+				e.lastTurn[x.r] = x.turn
 			}
 		}
 	}
-	for s := range cand {
-		if r, ok := semRank[s]; ok {
-			cand[s] += semWeight / (rrfK + float64(r))
+	for r := range cand {
+		if k, ok := semRank[r]; ok {
+			cand[r] += semWeight / (rrfK + float64(k))
 		}
 	}
-	rest := make([]*Session, 0, len(cand))
-	for s := range cand {
-		rest = append(rest, s)
+	rest := make([]Row, 0, len(cand))
+	for r := range cand {
+		rest = append(rest, r)
 	}
 	sort.Slice(rest, func(a, b int) bool {
 		if cand[rest[a]] != cand[rest[b]] {
 			return cand[rest[a]] > cand[rest[b]]
 		}
-		return rest[a].Updated.After(rest[b].Updated)
+		if !rest[a].S.Updated.Equal(rest[b].S.Updated) {
+			return rest[a].S.Updated.After(rest[b].S.Updated)
+		}
+		return rest[a].Topic > rest[b].Topic
 	})
-	return append(out, rest...), byMeaning
+	for _, r := range rest {
+		emit(r)
+	}
+	return out, byMeaning
 }
 
 // expand maps a query term to indexed terms with a score factor.

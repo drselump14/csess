@@ -50,6 +50,39 @@ func (sem *Semantic) best(s *Session, qv []float32) (cos float32, chunk int, ok 
 	return cos, chunk, ok
 }
 
+type rowSim struct {
+	topic int // -1: the whole session
+	cos   float32
+	turn  int // 0 = the summary vector
+}
+
+// rowsBest is, for each row of s (each topic, or the whole session when it
+// has none), its closest vector to qv. The summary vector counts for the
+// whole session only.
+func (sem *Semantic) rowsBest(s *Session, qv []float32) []rowSim {
+	vs := sem.vecs[s]
+	if len(vs) == 0 {
+		return nil
+	}
+	if len(s.topics) == 0 {
+		cos, c, _ := sem.best(s, qv)
+		return []rowSim{{-1, cos, c}}
+	}
+	out := make([]rowSim, 0, len(s.topics))
+	for ti, t := range s.topics {
+		x := rowSim{ti, -2, 0}
+		for i := t.Start; i < t.End && i+1 < len(vs); i++ {
+			if c := dot(qv, vs[i+1]); c > x.cos {
+				x.cos, x.turn = c, i+1
+			}
+		}
+		if x.turn > 0 {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
 // turnText is what exchange i means: the prompt, then Claude's reply.
 func turnText(s *Session, i int) string {
 	t := s.Prompts[i]

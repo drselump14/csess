@@ -116,8 +116,8 @@ func TestExchangeUnits(t *testing.T) {
 	if len(r) == 0 || r[0] != exact {
 		t.Fatalf("exact identifier should rank first: %v", titles(r))
 	}
-	if e.BestTurn(exact) != 1 {
-		t.Errorf("best turn = %d, want 1", e.BestTurn(exact))
+	if e.BestTurn(Row{exact, -1}) != 1 {
+		t.Errorf("best turn = %d, want 1", e.BestTurn(Row{exact, -1}))
 	}
 	// commands Claude ran are searchable
 	if r := e.Search("systemctl", now); len(r) != 1 || r[0] != exact {

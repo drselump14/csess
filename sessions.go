@@ -38,7 +38,8 @@ type Session struct {
 	Tools      []string // files read/edited and commands run after Prompts[i], one per line
 	LastReply  string
 
-	mem *Mem // claude-mem data (LoadMem); unexported so the gob cache skips it
+	mem    *Mem    // claude-mem data (LoadMem); unexported so the gob cache skips it
+	topics []Topic // nil = one topic (splitTopics); set by the UI goroutine
 }
 
 type rawLine struct {

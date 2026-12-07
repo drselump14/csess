@@ -22,6 +22,7 @@ Data comes straight from the session `.jsonl` files: the AI title (or `/rename` 
     csess -fetch-model          # one-time model download, only if mailsync's isn't installed
     csess -index                # embed all sessions now (e.g. after editing the embedd vocab), no TUI
     csess -no-cache             # skip the index entirely
+    csess -llm-config ''        # don't name topics with the local LLM (first-prompt titles)
 
 | Key | Action |
 | --- | --- |
@@ -73,13 +74,25 @@ Renaming appends the same `custom-title` record as Claude Code's `/rename`, so c
 
 From inside a session, the `pin-session` skill (`~/.claude/skills/pin-session`) runs `csess pin ${CLAUDE_SESSION_ID}`: `/pin-session`, `/pin-session my title`, `/pin-session unpin`, or just "pin this session as …".
 
+## Topics
+
+Long sessions often drift: a `climate-pilot` session goes from Sketchybar to a feedback form to humidifier shopping. csess splits such a session into **topics**, and search results are topics rather than whole sessions:
+
+    Humidifier placement in tatami room                       ← topic title
+    prompt 66: or perhaps i should put the humidifier on…     ← where it matched, inside this topic
+    work ◆ · 11h ago · topic 6/12 of climate-pilot
+
+- **Splitting** is local and needs the embeddings. It uses TextTiling over the per-exchange vectors: it compares the mean of the 3 substantive exchanges before each point with the 3 after it, and cuts where the dip is deeper than mean + ½ sd. A topic has at least 4 exchanges, and a session needs 6 substantive prompts to be split at all. Slash commands, `continued` and short prompts don't count. About 120 of 520 sessions split, into ~580 topics.
+- **Ranking:** each topic is ranked from its own exchanges. Up to 3 topics of one session can show. A session-level hit (title, claude-mem) goes to the session's best topic. The preview shows the topic range, a `Topics` table of contents with ▶ on the current one, and only that topic's prompts. Enter resumes the whole session as before.
+- **Titles:** topics are named in the background (`naming N topics…`) by the local LLM that mailsync uses for summaries. csess reads the `summary:` block of `~/.config/mailsync/config.yaml`, tries the endpoints in order (Bazzite Ollama `qwen3:8b`, then its CPU instance, then Osaurus), and marks a failed endpoint down for a minute. Each title takes ~0.2 s, and 4 run at once. Titles are cached in `~/.cache/csess/topic-titles.json`, keyed by the topic's prompts, so only new or changed topics are named. Until a topic is named, and with `-llm-config ''`, its title is its first prompt. Only the topic's prompts (each cut to 220 characters) and the project dir are sent, and only to those endpoints, which are your own machines. A `/rename` title still names the whole session.
+
 ## Startup
 
 The TUI draws from caches (~25 ms warm, ~140 ms after idle): the parse index, the claude-mem copy, and a keyword index built in parallel. The claude-mem db and the embeddings load behind it and update the list when they land. `CSESS_TRACE=1 csess` prints per-phase timings (and background load times on exit); `CSESS_TRACE=exit` stops before the TUI.
 
 ## Search
 
-Local, no network, ~3–12 ms per keystroke. A search covers all history; `-days` only limits the list while the search box is empty.
+Local, no network, ~3–12 ms per keystroke (only topic titles use the LLM, see Topics). A search covers all history; `-days` only limits the list while the search box is empty.
 
 BM25 runs over **passages**, not whole sessions: per session one unit for its title, dir/branch/profile/id and claude-mem notes, and one unit per exchange (your prompt, Claude's reply, the files and commands it used). Weights: title ×3, dir/branch/profile/id and claude-mem summaries ×1.5, prompts and observation titles ×1, commands/files ×0.8, replies ×0.6, observation facts ×0.5. A session scores by its best unit (plus a little for its other matching units), so words that occur together in one exchange beat the same words spread over a long session. Query words typed next to each other score extra where they're adjacent in the text (checked in the top 150 units), so `OLLAMA_NUM_PARALLEL` or `launchctl kickstart` find the exact line. Mild boost for recent sessions.
 

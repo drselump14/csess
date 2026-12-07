@@ -55,7 +55,7 @@ func profileStyle(name string) lipgloss.Style {
 type model struct {
 	all      []*Session
 	engine   *Engine
-	shown    []*Session
+	shown    []Row    // results: topics, or whole sessions
 	profiles []string // filter cycle: "" = all
 	pf       int
 	input    textinput.Model
@@ -67,13 +67,17 @@ type model struct {
 	chosen   *Session
 	fresh    bool // ctrl+o: start a new session seeded from claude-mem
 
-	sem       *Semantic         // local meaning search; nil = keywords only
-	byMeaning map[*Session]bool // shown sessions found only by meaning (≈)
-	explain   *Explainer        // why shown sessions match the query; nil = no query
-	note      string            // one-line message in the header
+	sem       *Semantic    // local meaning search; nil = keywords only
+	byMeaning map[Row]bool // shown rows found only by meaning (≈)
+	explain   *Explainer   // why shown sessions match the query; nil = no query
+	note      string       // one-line message in the header
 
 	engineGen  int     // bumped per engine build; older builds are dropped
 	initEngine tea.Cmd // the first build (gen 0), started by Init
+
+	titler  *Titler // names topics with a local model; nil = first-prompt titles
+	titleCh chan titleMsg
+	titling int // topics still being named
 
 	pins     Pins
 	pinsPath string
@@ -107,23 +111,25 @@ func (m *model) refilter() {
 	q := m.input.Value()
 	want := m.profiles[m.pf]
 	m.shown = m.shown[:0]
-	var src []*Session
+	var src []Row
 	m.byMeaning, m.explain = nil, nil
 	if m.engine == nil { // still indexing: the list in time order, unsearched
-		src = m.all
+		for _, s := range m.all {
+			src = append(src, Row{s, -1})
+		}
 	} else {
-		src, m.byMeaning = m.engine.Hybrid(q, time.Now(), m.sem)
+		src, m.byMeaning = m.engine.Rows(q, time.Now(), m.sem)
 		m.explain = m.engine.Explainer(q)
 	}
-	src = pinnedFirst(src, m.pins, strings.TrimSpace(q) == "")
 	empty := strings.TrimSpace(q) == ""
-	for _, s := range src {
-		_, pinned := m.pins[s.ID]
-		if empty && !pinned && s.Updated.Before(m.since) {
+	src = pinnedRowsFirst(src, m.pins, empty)
+	for _, r := range src {
+		_, pinned := m.pins[r.S.ID]
+		if empty && !pinned && r.S.Updated.Before(m.since) {
 			continue
 		}
-		if want == "" || s.Profile == want || want == pinnedFilter && pinned {
-			m.shown = append(m.shown, s)
+		if want == "" || r.S.Profile == want || want == pinnedFilter && pinned {
+			m.shown = append(m.shown, r)
 		}
 	}
 	if m.cursor >= len(m.shown) {
@@ -165,13 +171,13 @@ func (m *model) syncPreview() {
 		m.previewd = ""
 		return
 	}
-	s := m.shown[m.cursor]
-	key := s.Profile + s.ID + "\x00" + m.input.Value()
+	r := m.shown[m.cursor]
+	key := fmt.Sprintf("%s%s\x00%d\x00%s", r.S.Profile, r.S.ID, r.Topic, m.input.Value())
 	if key == m.previewd {
 		return
 	}
 	m.previewd = key
-	m.vp.SetContent(m.renderPreview(s, m.vp.Width))
+	m.vp.SetContent(m.renderPreview(r, m.vp.Width))
 	m.vp.GotoTop()
 }
 
@@ -194,8 +200,49 @@ type memMsg struct {
 }
 
 type semMsg struct {
-	sem *Semantic
-	err error
+	sem    *Semantic
+	err    error
+	topics [][]Topic // per m.all, split from the exchange vectors
+}
+
+// startTitles applies cached topic titles and starts naming the rest,
+// newest sessions first, off the UI goroutine.
+func (m *model) startTitles() tea.Cmd {
+	if m.titler == nil || m.titleCh != nil {
+		return nil
+	}
+	var jobs []titleJob
+	for _, s := range m.all {
+		if len(s.topics) < 2 {
+			continue
+		}
+		var c *Session
+		for i, tp := range s.topics {
+			key := topicKey(s, tp)
+			if t, ok := m.titler.Cached(key); ok {
+				s.topics[i].Title, s.topics[i].Named = t, true
+				continue
+			}
+			if c == nil {
+				cp := *s
+				cp.topics = nil
+				c = &cp
+			}
+			jobs = append(jobs, titleJob{s: c, orig: s, tp: tp, key: key})
+		}
+	}
+	m.previewd = ""
+	m.refilter()
+	if len(jobs) == 0 {
+		return nil
+	}
+	par := 4
+	if len(m.titler.ends) > 0 && m.titler.ends[0].Parallel > 0 {
+		par = min(16, m.titler.ends[0].Parallel)
+	}
+	m.titleCh, m.titling = make(chan titleMsg, 16), len(jobs)
+	go m.titler.runTitles(jobs, par, m.titleCh)
+	return waitTitle(m.titleCh)
 }
 
 func (m model) Init() tea.Cmd { return tea.Batch(textinput.Blink, m.readMem(), m.initEngine) }
@@ -225,14 +272,20 @@ func (m model) loadSemantic() tea.Cmd {
 	load, ss, snap := m.loadSem, m.all, snapshot(m.all)
 	return func() tea.Msg {
 		sem, err := load(snap)
+		var topics [][]Topic
 		if sem != nil { // vectors were keyed by the copies
 			vecs := make(map[*Session][][]float32, len(ss))
+			topics = make([][]Topic, len(ss))
 			for i, c := range snap {
-				vecs[ss[i]] = sem.vecs[c]
+				vs := sem.vecs[c]
+				vecs[ss[i]] = vs
+				if len(vs) > 1 {
+					topics[i] = splitTopics(c, vs[1:])
+				}
 			}
 			sem.vecs = vecs
 		}
-		return semMsg{sem, err}
+		return semMsg{sem, err, topics}
 	}
 }
 
@@ -268,18 +321,38 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, m.loadSemantic()
+	case titleMsg:
+		if msg.done {
+			m.titling = 0
+			if msg.err != nil {
+				m.loadLog += "\ncsess: topic titles: " + msg.err.Error()
+			}
+			return m, nil
+		}
+		m.titling = max(0, m.titling-1)
+		for i, tp := range msg.sess.topics {
+			if topicKey(msg.sess, tp) == msg.key {
+				msg.sess.topics[i].Title, msg.sess.topics[i].Named = msg.title, true
+				m.previewd = ""
+				m.syncPreview()
+				break
+			}
+		}
+		return m, waitTitle(m.titleCh)
 	case semMsg:
 		m.loadLog += fmt.Sprintf("\ncsess: embeddings   %6.1fms after start", float64(time.Since(m.loadStart).Microseconds())/1000)
 		if msg.err != nil {
 			m.note = "meaning search off: " + msg.err.Error()
 		}
+		for i, ts := range msg.topics {
+			m.all[i].topics = ts
+		}
 		if msg.sem != nil {
 			m.sem = msg.sem
-			if m.input.Value() != "" {
-				m.refilter()
-			}
 		}
-		return m, nil
+		m.previewd = ""
+		m.refilter()
+		return m, m.startTitles()
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
 		m.vp.Width = max(10, m.w-m.listWidth()-3)
@@ -296,12 +369,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "ctrl+t":
 			if len(m.shown) > 0 {
-				m.togglePin(m.shown[m.cursor])
+				m.togglePin(m.shown[m.cursor].S)
 			}
 			return m, nil
 		case "ctrl+r":
 			if len(m.shown) > 0 {
-				s := m.shown[m.cursor]
+				s := m.shown[m.cursor].S
 				m.renaming = s
 				m.rename = textinput.New()
 				m.rename.Prompt = "rename ❯ "
@@ -327,15 +400,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if len(m.shown) == 0 {
 				return m, nil
 			}
-			if m.shown[m.cursor].mem == nil {
+			if m.shown[m.cursor].S.mem == nil {
 				m.note = "no claude-mem summary for this session; enter resumes it"
 				return m, nil
 			}
-			m.chosen, m.fresh = m.shown[m.cursor], true
+			m.chosen, m.fresh = m.shown[m.cursor].S, true
 			return m, tea.Quit
 		case "enter":
 			if len(m.shown) > 0 {
-				m.chosen = m.shown[m.cursor]
+				m.chosen = m.shown[m.cursor].S
 				return m, tea.Quit
 			}
 			return m, nil
@@ -420,7 +493,7 @@ func (m *model) togglePin(s *Session) {
 	m.previewd = ""
 	m.refilter()
 	for i, x := range m.shown { // list reordered: follow the session
-		if x == s {
+		if x.S == s {
 			m.cursor = i
 			break
 		}
@@ -452,6 +525,8 @@ func (m model) View() string {
 	switch {
 	case m.engine == nil && m.input.Value() != "":
 		status = "  " + sMuted.Render("indexing…")
+	case m.titling > 0 && m.note == "":
+		status = "  " + sMuted.Render(fmt.Sprintf("naming %d topics…", m.titling))
 	case m.note != "":
 		status = "  " + sErr.Render(m.note)
 	case len(m.byMeaning) > 0:
@@ -482,25 +557,30 @@ func (m model) View() string {
 	return header + "\n\n" + body + "\n" + ansi.Truncate(help, m.w, "…")
 }
 
-func (m model) renderRow(s *Session, sel bool, w int) []string {
+func (m model) renderRow(r Row, sel bool, w int) []string {
+	s := r.S
 	bar := "  "
 	ts := sTitle
 	if sel {
 		bar = sBar.Render("▌ ")
 		ts = sSelTitle
 	}
-	title := ts.Render(ansi.Truncate(s.Headline(), w-3, "…"))
+	title := ts.Render(ansi.Truncate(r.Title(), w-3, "…"))
+	if _, ok := m.pins[s.ID]; ok {
+		title = "📌 " + ts.Render(ansi.Truncate(r.Title(), w-6, "…"))
+	}
 	mark := ""
 	if s.mem != nil {
 		mark = sSelTitle.Render(" ◆")
 	}
-	if _, ok := m.pins[s.ID]; ok {
-		title = "📌 " + ts.Render(ansi.Truncate(s.Headline(), w-6, "…"))
+	where := shortPath(s.CWD)
+	if t := r.topic(); t != nil { // which session, and where in it
+		where = fmt.Sprintf("topic %d/%d of %s", r.Topic+1, len(s.topics), s.Headline())
 	}
-	meta := profileStyle(s.Profile).Render(s.Profile) + mark + sMuted.Render(" · "+relTime(s.Updated)+" · "+shortPath(s.CWD))
+	meta := profileStyle(s.Profile).Render(s.Profile) + mark + sMuted.Render(" · "+relTime(s.Updated)+" · "+where)
 	return []string{
 		bar + title,
-		bar + m.whyLine(s, w-3),
+		bar + m.whyLine(r, w-3),
 		bar + ansi.Truncate(meta, w-3, "…"),
 		"",
 	}
@@ -508,13 +588,14 @@ func (m model) renderRow(s *Session, sel bool, w int) []string {
 
 // whyLine is the row's second line: with a query, where it matched (or that
 // it matched by meaning); without one, the latest activity.
-func (m model) whyLine(s *Session, w int) string {
-	if h, ok := m.topHit(s); ok {
+func (m model) whyLine(r Row, w int) string {
+	s := r.S
+	if h, ok := m.topHit(r); ok {
 		label := sMuted.Render(h.Field + ": ")
 		return label + snippet(h, w-lipgloss.Width(label), sHit, sMuted)
 	}
-	if m.byMeaning[s] {
-		if t, ok := m.closestTurn(s); ok {
+	if m.byMeaning[r] {
+		if t := m.engine.BestTurn(r); t > 0 && t <= len(s.Prompts) {
 			label := sSelTitle.Render(fmt.Sprintf("≈ exchange %d: ", t))
 			return label + sMuted.Render(ansi.Truncate(oneLine(s.Prompts[t-1]), w-lipgloss.Width(label), "…"))
 		}
@@ -530,14 +611,31 @@ func (m model) whyLine(s *Session, w int) string {
 	return ""
 }
 
+// rowHits are the query's hits in r: in its topic's exchanges (plus the
+// session's title and notes), or anywhere for a whole-session row.
+func (m model) rowHits(r Row) []Hit {
+	hs := m.explain.Hits(r.S)
+	t := r.topic()
+	if t == nil {
+		return hs
+	}
+	var out []Hit
+	for _, h := range hs {
+		if h.Turn == 0 || h.Turn-1 >= t.Start && h.Turn-1 < t.End {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
 // topHit is the hit to show first: the best one in the exchange that made
-// the session rank, else the best overall.
-func (m model) topHit(s *Session) (Hit, bool) {
-	hs := m.explain.Hits(s)
+// the row rank, else its best.
+func (m model) topHit(r Row) (Hit, bool) {
+	hs := m.rowHits(r)
 	if len(hs) == 0 {
 		return Hit{}, false
 	}
-	if t := m.engine.BestTurn(s); t > 0 {
+	if t := m.engine.BestTurn(r); t > 0 {
 		for _, h := range hs {
 			if h.Turn == t {
 				return h, true
@@ -547,43 +645,22 @@ func (m model) topHit(s *Session) (Hit, bool) {
 	return hs[0], true
 }
 
-// closestTurn is the exchange (1-based) of s closest in meaning to the
-// query; ok is false without meaning search or when its summary is closest.
-func (m model) closestTurn(s *Session) (int, bool) {
-	if m.sem == nil {
-		return 0, false
+// matchedTurn is the exchange to show for the query: the one that ranked
+// the row, else its first keyword hit in an exchange. 0 = none.
+func (m model) matchedTurn(r Row) (turn int, byMeaning bool) {
+	if t := m.engine.BestTurn(r); t > 0 && t <= len(r.S.Prompts) {
+		return t, m.byMeaning[r]
 	}
-	terms, _, _ := parseQuery(m.input.Value(), time.Now())
-	if len(terms) == 0 {
-		return 0, false
-	}
-	qv := m.sem.query(strings.Join(terms, " "))
-	if qv == nil {
-		return 0, false
-	}
-	_, c, ok := m.sem.best(s, qv)
-	return c, ok && c > 0 && c <= len(s.Prompts)
-}
-
-// matchedTurn is the exchange to show for the query: the one with the best
-// keyword hit, else the closest in meaning. 0 = none.
-func (m model) matchedTurn(s *Session) (turn int, byMeaning bool) {
-	if t := m.engine.BestTurn(s); t > 0 && t <= len(s.Prompts) {
-		return t, m.byMeaning[s]
-	}
-	for _, h := range m.explain.Hits(s) {
+	for _, h := range m.rowHits(r) {
 		if h.Turn > 0 {
 			return h.Turn, false
 		}
-	}
-	if t, ok := m.closestTurn(s); ok {
-		return t, true
 	}
 	return 0, false
 }
 
 // renderTurn shows exchange t: the prompt, files and commands that match,
-// and Claude's reply around the first match.
+// and Claude's reply around the densest match.
 func (m model) renderTurn(s *Session, t int, byMeaning bool, w int) string {
 	wrap := lipgloss.NewStyle().Width(w)
 	plain := lipgloss.NewStyle()
@@ -617,14 +694,18 @@ func (m model) renderTurn(s *Session, t int, byMeaning bool, w int) string {
 	return b.String()
 }
 
-func (m model) renderPreview(s *Session, w int) string {
+func (m model) renderPreview(r Row, w int) string {
+	s := r.S
 	wrap := lipgloss.NewStyle().Width(w)
 	var b strings.Builder
-	b.WriteString(wrap.Render(sSelTitle.Render(s.Headline())) + "\n")
-	if s.Headline() != s.Title {
+	b.WriteString(wrap.Render(sSelTitle.Render(r.Title())) + "\n")
+	tp := r.topic()
+	if tp != nil {
+		b.WriteString(wrap.Render(sMuted.Render(fmt.Sprintf("topic %d/%d · exchanges %d–%d of ", r.Topic+1, len(s.topics), tp.Start+1, tp.End))+s.Headline()) + "\n")
+	} else if s.Headline() != s.Title {
 		b.WriteString(wrap.Render(sMuted.Render("started as: ")+s.Title) + "\n")
 	}
-	if a := s.Activity(); a != "" {
+	if a := s.Activity(); a != "" && tp == nil {
 		b.WriteString(wrap.Render(sMuted.Render("latest:     ")+clip(oneLine(a), 200)) + "\n")
 	}
 	pin := ""
@@ -643,18 +724,30 @@ func (m model) renderPreview(s *Session, w int) string {
 	kv("updated", s.Updated.Local().Format("2006-01-02 15:04")+"  ("+relTime(s.Updated)+")")
 	kv("prompts", fmt.Sprint(len(s.Prompts)))
 
-	if hs := m.explain.Hits(s); len(hs) > 0 {
+	if hs := m.rowHits(r); len(hs) > 0 {
 		got, total := m.explain.Terms(hs)
 		b.WriteString("\n" + sHeading.Render("Why it matched") + sMuted.Render(fmt.Sprintf("  %d/%d words · %d places", got, total, len(hs))) + "\n")
 		for _, h := range hs[:min(len(hs), 8)] {
 			label := sMuted.Render(fmt.Sprintf("%-13s ", h.Field))
 			b.WriteString(label + snippet(h, max(10, w-lipgloss.Width(label)), sHit, lipgloss.NewStyle()) + "\n")
 		}
-	} else if m.byMeaning[s] {
+	} else if m.byMeaning[r] {
 		b.WriteString("\n" + sHeading.Render("Why it matched") + sMuted.Render("  no shared words: close in meaning to the query ("+m.sem.label()+")") + "\n")
 	}
-	if t, mean := m.matchedTurn(s); t > 0 {
+	if t, mean := m.matchedTurn(r); t > 0 {
 		b.WriteString(m.renderTurn(s, t, mean, w))
+	}
+
+	if len(s.topics) > 1 {
+		b.WriteString("\n" + sHeading.Render("Topics") + sMuted.Render(fmt.Sprintf("  %d in this session", len(s.topics))) + "\n")
+		for i, t := range s.topics {
+			mark, st := "  ", lipgloss.NewStyle()
+			if i == r.Topic {
+				mark, st = sBar.Render("▶ "), sSelTitle
+			}
+			rng := sMuted.Render(fmt.Sprintf("%3d–%-3d ", t.Start+1, t.End))
+			b.WriteString(ansi.Truncate(mark+rng+st.Render(t.Title), w, "…") + "\n")
+		}
 	}
 
 	if s.mem != nil {
@@ -676,12 +769,18 @@ func (m model) renderPreview(s *Session, w int) string {
 		}
 	}
 
-	b.WriteString("\n" + sHeading.Render("Prompts") + "\n")
-	for i, p := range s.Prompts {
-		line := fmt.Sprintf("%2d. %s", i+1, clip(oneLine(p), 280))
+	from, to := 0, len(s.Prompts)
+	head := "Prompts"
+	if tp != nil {
+		from, to = tp.Start, tp.End
+		head = fmt.Sprintf("Prompts in this topic (%d–%d)", from+1, to)
+	}
+	b.WriteString("\n" + sHeading.Render(head) + "\n")
+	for i := from; i < to; i++ {
+		line := fmt.Sprintf("%2d. %s", i+1, clip(oneLine(s.Prompts[i]), 280))
 		b.WriteString(wrap.Render(line) + "\n")
 	}
-	if s.LastReply != "" {
+	if s.LastReply != "" && tp == nil {
 		b.WriteString("\n" + sHeading.Render("Last reply") + "\n")
 		b.WriteString(wrap.Render(clip(s.LastReply, 2000)) + "\n")
 	}
@@ -804,6 +903,7 @@ func main() {
 	modelDir := flag.String("model", defaultModelDir(), "Model2Vec model dir, used in-process when embedd isn't running (env CSESS_MODEL; mailsync's is reused when installed)")
 	indexOnly := flag.Bool("index", false, "embed every session into the vector cache (all days unless -days is given), print a summary, then exit; e.g. after editing the embedd vocab")
 	fetchModel := flag.Bool("fetch-model", false, "download the embedding model (~530 MB, pinned, SHA-256 checked) into "+shortPath(ownModelDir())+", then exit")
+	llmConfig := flag.String("llm-config", defaultLLMConfig(), "YAML whose summary: block lists the local model endpoints that name topics (mailsync's config; env CSESS_LLM_CONFIG; \"\" = first-prompt titles only)")
 	memPath := flag.String("mem", defaultMemPath(), "claude-mem db to read summaries/observations from (\"\" = off; env CSESS_MEM_DB)")
 	noCache := flag.Bool("no-cache", false, "ignore and don't write the index at "+shortPath(defaultIndexPath()))
 	flag.Usage = func() {
@@ -920,6 +1020,11 @@ func main() {
 	mdl.initEngine = func() tea.Msg { return engineMsg{buildEngine(sessions, snap), 0} }
 	mdl.memPath, mdl.memCache, mdl.loadSem = *memPath, memCache, loadSem
 	mdl.pins, mdl.pinsPath, mdl.since = pins, pinsPath, since
+	if *llmConfig != "" && !*noCache {
+		if ends := loadLLMEndpoints(*llmConfig); len(ends) > 0 {
+			mdl.titler = newTitler(ends, defaultTitleCachePath())
+		}
+	}
 	mdl.refilter() // pinned first
 
 	trace("engine")

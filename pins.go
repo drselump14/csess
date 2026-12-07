@@ -219,19 +219,33 @@ func titleSuffix(t string) string {
 // order. byPinTime sorts the pinned ones newest pin first; otherwise they
 // keep their order in ss (search relevance).
 func pinnedFirst(ss []*Session, p Pins, byPinTime bool) []*Session {
-	if len(p) == 0 {
-		return ss
+	rows := make([]Row, len(ss))
+	for i, s := range ss {
+		rows[i] = Row{s, -1}
 	}
-	var pinned, rest []*Session
-	for _, s := range ss {
-		if _, ok := p[s.ID]; ok {
-			pinned = append(pinned, s)
+	rows = pinnedRowsFirst(rows, p, byPinTime)
+	out := make([]*Session, len(rows))
+	for i, r := range rows {
+		out[i] = r.S
+	}
+	return out
+}
+
+// pinnedRowsFirst is pinnedFirst for result rows.
+func pinnedRowsFirst(rs []Row, p Pins, byPinTime bool) []Row {
+	if len(p) == 0 {
+		return rs
+	}
+	var pinned, rest []Row
+	for _, r := range rs {
+		if _, ok := p[r.S.ID]; ok {
+			pinned = append(pinned, r)
 		} else {
-			rest = append(rest, s)
+			rest = append(rest, r)
 		}
 	}
 	if byPinTime {
-		sort.SliceStable(pinned, func(a, b int) bool { return p[pinned[a].ID].After(p[pinned[b].ID]) })
+		sort.SliceStable(pinned, func(a, b int) bool { return p[pinned[a].S.ID].After(p[pinned[b].S.ID]) })
 	}
 	return append(pinned, rest...)
 }
