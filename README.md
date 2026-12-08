@@ -34,6 +34,8 @@ Data comes straight from the session `.jsonl` files: the AI title (or `/rename` 
 | ctrl+o | new session from the claude-mem summary (◆ sessions only), see below |
 | ctrl+t | pin / unpin the selected session |
 | ctrl+r | rename it (enter saves, esc cancels) |
+| ctrl+s | sort picker: relevance (default), last active newest/oldest, started, name, folder, most prompts. ↑↓ + enter, or 1–7; the header shows `↕ <order>` when not relevance |
+| ctrl+g | pins on top on/off: off, pinned sessions sort like the rest (still marked 📌; header shows `📌off`) |
 | esc | clear search, then quit |
 
 The TUI draws on stderr, so `csess -print | pbcopy` works.
@@ -80,7 +82,7 @@ Long sessions often drift: a `climate-pilot` session goes from Sketchybar to a f
 
     Humidifier placement in tatami room                       ← topic title
     prompt 66: or perhaps i should put the humidifier on…     ← where it matched, inside this topic
-    work ◆ · 11h ago · topic 6/12 of climate-pilot
+    work ◆ · 11h ago · ~/repos/climate-pilot · topic 6/12 of climate-pilot
 
 - **Splitting** is local and needs the embeddings. It uses TextTiling over the per-exchange vectors: it compares the mean of the 3 substantive exchanges before each point with the 3 after it, and cuts where the dip is deeper than mean + ½ sd. A topic has at least 4 exchanges, and a session needs 6 substantive prompts to be split at all. Slash commands, `continued` and short prompts don't count. About 120 of 520 sessions split, into ~580 topics.
 - **Ranking:** each topic is ranked from its own exchanges. Up to 3 topics of one session can show. A session-level hit (title, claude-mem) goes to the session's best topic. The preview shows the topic range, a `Topics` table of contents with ▶ on the current one, and only that topic's prompts. Enter resumes the whole session as before.

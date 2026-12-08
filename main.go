@@ -84,6 +84,10 @@ type model struct {
 	pinsPath string
 	since    time.Time       // with an empty search, list only sessions updated since (zero = all)
 	renaming *Session        // ctrl+r: session whose title is being edited
+	sortBy   int             // index into sortModes (ctrl+s)
+	sorting  bool            // the sort picker is open
+	sortPick int             // its cursor
+	pinsOff  bool            // ctrl+g: pinned sessions don't float to the top
 	rename   textinput.Model // the title editor
 
 	// background loading (Init): claude-mem db, then embeddings
@@ -125,12 +129,18 @@ func (m *model) refilter() {
 		m.explain = m.engine.Explainer(q)
 	}
 	empty := strings.TrimSpace(q) == ""
-	if k := perfect; k > 0 && k <= len(src) {
+	if m.sortBy > 0 {
+		sortModes[m.sortBy].sort(src)
+		perfect = 0 // groups don't apply outside relevance order
+	}
+	if m.pinsOff {
+		// pins sort like any other row
+	} else if k := perfect; k > 0 && k <= len(src) {
 		// pins lead within their group: a pinned partial hit must not
 		// bury a row that matches every word
 		src = append(pinnedRowsFirst(slices.Clone(src[:k]), m.pins, false), pinnedRowsFirst(src[k:], m.pins, false)...)
 	} else {
-		src = pinnedRowsFirst(src, m.pins, empty)
+		src = pinnedRowsFirst(src, m.pins, empty && m.sortBy == 0)
 	}
 	for _, r := range src {
 		_, pinned := m.pins[r.S.ID]
@@ -375,7 +385,29 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.renaming != nil {
 			return m.updateRename(msg)
 		}
+		if m.sorting {
+			return m.updateSort(msg)
+		}
 		switch msg.String() {
+		case "ctrl+s":
+			m.sorting, m.sortPick = true, m.sortBy
+			return m, nil
+		case "ctrl+g":
+			m.pinsOff = !m.pinsOff
+			var cur Row
+			if len(m.shown) > 0 {
+				cur = m.shown[m.cursor]
+			}
+			m.refilter()
+			for i, x := range m.shown { // list reordered: follow the row
+				if x == cur {
+					m.cursor = i
+					break
+				}
+			}
+			m.clampOffset()
+			m.syncPreview()
+			return m, nil
 		case "ctrl+t":
 			if len(m.shown) > 0 {
 				m.togglePin(m.shown[m.cursor].S)
@@ -464,6 +496,51 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+// updateSort drives the sort picker: move, enter applies, esc cancels.
+func (m model) updateSort(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "ctrl+s", "q":
+		m.sorting = false
+	case "ctrl+c":
+		return m, tea.Quit
+	case "up", "ctrl+p", "ctrl+k", "k":
+		m.sortPick = (m.sortPick - 1 + len(sortModes)) % len(sortModes)
+	case "down", "ctrl+n", "ctrl+j", "j":
+		m.sortPick = (m.sortPick + 1) % len(sortModes)
+	case "enter":
+		m.sorting, m.sortBy = false, m.sortPick
+		m.cursor, m.offset = 0, 0
+		m.refilter()
+	default:
+		if k := msg.String(); len(k) == 1 && k[0] >= '1' && int(k[0]-'1') < len(sortModes) {
+			m.sorting, m.sortBy = false, int(k[0]-'1')
+			m.cursor, m.offset = 0, 0
+			m.refilter()
+		}
+	}
+	return m, nil
+}
+
+// sortView is the sort picker box.
+func (m model) sortView() string {
+	lines := []string{sSelTitle.Render("Sort by"), ""}
+	for i, sm := range sortModes {
+		mark := "  "
+		if i == m.sortBy {
+			mark = "• "
+		}
+		line := fmt.Sprintf("%s%d  %s", mark, i+1, sm.name)
+		if i == m.sortPick {
+			lines = append(lines, sBar.Render("▌")+sSelTitle.Render(line))
+		} else {
+			lines = append(lines, " "+line)
+		}
+	}
+	lines = append(lines, "", sMuted.Render("↑↓ move · enter/1-"+fmt.Sprint(len(sortModes))+" pick · esc cancel"))
+	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("8")).
+		Padding(0, 2).Render(strings.Join(lines, "\n"))
+}
+
 func (m model) updateRename(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "ctrl+c":
@@ -548,6 +625,12 @@ func (m model) View() string {
 		search = m.rename.View()
 		status = "  " + sMuted.Render("enter save (also in claude's /resume) · esc cancel")
 	}
+	if m.sortBy > 0 {
+		count += sMuted.Render(" ↕ " + sortModes[m.sortBy].short)
+	}
+	if m.pinsOff {
+		count += sMuted.Render(" 📌off")
+	}
 	header := lipgloss.JoinHorizontal(lipgloss.Top, search, "  ", chip, " ", count, status)
 	header = ansi.Truncate(header, m.w, "")
 
@@ -561,8 +644,11 @@ func (m model) View() string {
 		Render(strings.Join(rows, "\n"))
 	sep := sMuted.Render(strings.Repeat("│\n", m.bodyHeight()-1) + "│")
 	body := lipgloss.JoinHorizontal(lipgloss.Top, list, " ", sep, " ", m.vp.View())
+	if m.sorting {
+		body = lipgloss.Place(m.w, m.bodyHeight(), lipgloss.Center, lipgloss.Center, m.sortView())
+	}
 
-	help := sMuted.Render("↑↓/^n^p move · type to search · tab profile · ^d/^u scroll preview · enter resume · ^o new from summary · ^t pin · ^r rename · esc clear/quit")
+	help := sMuted.Render("↑↓/^n^p move · type to search · tab profile · ^d/^u scroll preview · enter resume · ^o new from summary · ^t pin · ^g pins on top · ^s sort · ^r rename · esc clear/quit")
 	return header + "\n\n" + body + "\n" + ansi.Truncate(help, m.w, "…")
 }
 
@@ -584,7 +670,7 @@ func (m model) renderRow(r Row, sel bool, w int) []string {
 	}
 	where := shortPath(s.CWD)
 	if t := r.topic(); t != nil { // which session, and where in it
-		where = fmt.Sprintf("topic %d/%d of %s", r.Topic+1, len(s.topics), s.Headline())
+		where += fmt.Sprintf(" · topic %d/%d of %s", r.Topic+1, len(s.topics), s.Headline())
 	}
 	meta := profileStyle(s.Profile).Render(s.Profile) + mark + sMuted.Render(" · "+relTime(s.Updated)+" · "+where)
 	return []string{
@@ -1062,4 +1148,39 @@ func main() {
 		fmt.Fprintln(os.Stderr, "csess:", err)
 		os.Exit(1)
 	}
+}
+
+// sortMode is one order of the list (ctrl+s). Mode 0 is relevance: the
+// search ranking, or the newest first with an empty search.
+type sortMode struct {
+	name, short string
+	less        func(a, b Row) bool // nil: keep the ranking
+}
+
+var sortModes = []sortMode{
+	{"relevance (best match; newest when not searching)", "relevance", nil},
+	{"last active, newest first", "newest", func(a, b Row) bool { return a.S.Updated.After(b.S.Updated) }},
+	{"last active, oldest first", "oldest", func(a, b Row) bool { return a.S.Updated.Before(b.S.Updated) }},
+	{"started, newest first", "started", func(a, b Row) bool { return started(a.S).After(started(b.S)) }},
+	{"name, A–Z", "name", func(a, b Row) bool { return strings.ToLower(a.Title()) < strings.ToLower(b.Title()) }},
+	{"folder, A–Z (newest first within)", "folder", func(a, b Row) bool {
+		if a.S.CWD != b.S.CWD {
+			return strings.ToLower(shortPath(a.S.CWD)) < strings.ToLower(shortPath(b.S.CWD))
+		}
+		return a.S.Updated.After(b.S.Updated)
+	}},
+	{"most prompts first", "longest", func(a, b Row) bool { return len(a.S.Prompts) > len(b.S.Prompts) }},
+}
+
+func (sm sortMode) sort(rs []Row) {
+	if sm.less != nil {
+		sort.SliceStable(rs, func(i, j int) bool { return sm.less(rs[i], rs[j]) })
+	}
+}
+
+func started(s *Session) time.Time {
+	if s.Started.IsZero() {
+		return s.Updated
+	}
+	return s.Started
 }
