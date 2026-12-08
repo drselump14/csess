@@ -310,13 +310,36 @@ type ScanOptions struct {
 // Scan loads sessions from every profile's projects dir, newest first.
 func Scan(profiles []Profile, opt ScanOptions) []*Session {
 	type job struct {
-		p    Profile
-		path string
+		p       Profile
+		path    string
+		isAgy   bool
+		agyID   string
+		agyMeta agyMeta
 	}
 	var jobs []job
 	seen := map[string]bool{}
 	var dirs []string
 	for _, p := range profiles {
+		if isAgyProfile(p) {
+			meta := loadAgyMeta(p.Dir)
+			brainDir := filepath.Join(p.Dir, "brain")
+			dirs = append(dirs, brainDir+string(filepath.Separator))
+			files, _ := filepath.Glob(filepath.Join(brainDir, "*", ".system_generated", "logs", "transcript.jsonl"))
+			for _, f := range files {
+				seen[f] = true
+				rel, err := filepath.Rel(brainDir, f)
+				if err != nil {
+					continue
+				}
+				id := strings.SplitN(rel, string(filepath.Separator), 2)[0]
+				m := meta[id]
+				if m.IsSubagent {
+					continue
+				}
+				jobs = append(jobs, job{p: p, path: f, isAgy: true, agyID: id, agyMeta: m})
+			}
+			continue
+		}
 		dirs = append(dirs, filepath.Join(p.Dir, "projects")+string(filepath.Separator))
 		files, _ := filepath.Glob(filepath.Join(p.Dir, "projects", "*", "*.jsonl"))
 		for _, f := range files {
@@ -324,7 +347,7 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 			if !opt.IncludeHidden && hiddenProject(f, opt.HiddenProjects) {
 				continue
 			}
-			jobs = append(jobs, job{p, f}) // stat in the workers: thousands of files
+			jobs = append(jobs, job{p: p, path: f}) // stat in the workers: thousands of files
 		}
 	}
 	opt.Index.prune(dirs, seen)
@@ -339,7 +362,11 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 			for i := range ch {
 				j := jobs[i]
 				fi, err := os.Stat(j.path)
-				_, keep := opt.Keep[strings.TrimSuffix(filepath.Base(j.path), ".jsonl")]
+				id := strings.TrimSuffix(filepath.Base(j.path), ".jsonl")
+				if j.isAgy {
+					id = j.agyID
+				}
+				_, keep := opt.Keep[id]
 				if err != nil || fi.ModTime().Before(opt.Since) && !keep {
 					continue
 				}
@@ -350,17 +377,32 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 					if err != nil {
 						continue
 					}
-					s, err = parseSession(f)
+					if j.isAgy {
+						s, err = parseAgySession(f)
+					} else {
+						s, err = parseSession(f)
+					}
 					f.Close()
 					if err != nil {
 						continue
 					}
-					s.ID = strings.TrimSuffix(filepath.Base(j.path), ".jsonl")
+					s.ID = id
 					if s.Updated.IsZero() || mod.After(s.Updated) {
 						s.Updated = mod
 					}
 					s.Path = j.path
 					opt.Index.put(j.path, size, mod, s)
+				}
+				if j.isAgy {
+					if j.agyMeta.Title != "" && !s.Named {
+						s.Title = j.agyMeta.Title
+					}
+					if j.agyMeta.CWD != "" && s.CWD == "" {
+						s.CWD = j.agyMeta.CWD
+					}
+					if j.agyMeta.LastModified.After(s.Updated) {
+						s.Updated = j.agyMeta.LastModified
+					}
 				}
 				if len(s.Prompts) == 0 {
 					continue

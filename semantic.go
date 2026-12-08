@@ -29,14 +29,17 @@ const maxCachedVecs = 60000
 // Semantic holds a session's vectors: [0] its summary (embedText), then one
 // per exchange (turnText), so a topic a long session got to late is found.
 type Semantic struct {
-	embed   func(string) []float32 // query embedding (a fake in tests); nil result = skip
-	close   func() error
-	backend string // embedder version, e.g. "potion-…@ab12+cd34" (embedd) or "local:…"
-	vecs    map[*Session][][]float32
-	fresh   int // texts embedded by this load (not from the cache)
+	embed      func(string) []float32 // query embedding (a fake in tests); nil result = skip
+	embedAsync func(string) []float32 // non-nil for network embedders: called off the UI goroutine
+	asyncQuery bool                   // true: query() is cache-only; UI triggers embedAsync via debounce
+	close      func() error
+	backend    string // embedder version, e.g. "potion-…@ab12+cd34" (embedd) or "local:…"
+	vecs       map[*Session][][]float32
+	fresh      int // texts embedded by this load (not from the cache)
 
-	lastQ string // query() cache: the UI asks for one query many times
-	lastV []float32
+	lastQ  string // query() cache: the UI asks for one query many times
+	lastV  []float32
+	qcache map[string][]float32
 }
 
 // best is s's closest vector to qv: its cosine and which (0 = the summary,
@@ -202,7 +205,19 @@ func pickEmbedder(sock, modelDir string) (embedder, error) {
 // cachePath ("" = no cache) for unchanged text and the same embedder version.
 // With neither available it returns (nil, nil): semantic search is then off.
 func LoadSemantic(sock, modelDir, cachePath string, ss []*Session) (*Semantic, error) {
-	e, err := pickEmbedder(sock, modelDir)
+	return LoadSemanticGemini("", sock, modelDir, cachePath, ss)
+}
+
+// LoadSemanticGemini is LoadSemantic, preferring Gemini API embeddings when
+// geminiKey is non-empty and falling back to embedd/local otherwise.
+func LoadSemanticGemini(geminiKey, sock, modelDir, cachePath string, ss []*Session) (*Semantic, error) {
+	var e embedder
+	var err error
+	if geminiKey != "" {
+		e = newGeminiEmbedder(geminiKey)
+	} else {
+		e, err = pickEmbedder(sock, modelDir)
+	}
 	if e == nil || err != nil {
 		return nil, err
 	}
@@ -221,13 +236,22 @@ func LoadSemantic(sock, modelDir, cachePath string, ss []*Session) (*Semantic, e
 		cache.Vecs = map[string][]float32{}
 	}
 
-	sem := &Semantic{close: e.close, backend: e.version(), vecs: make(map[*Session][][]float32, len(ss))}
-	sem.embed = func(q string) []float32 {
+	sem := &Semantic{close: e.close, backend: e.version(), vecs: make(map[*Session][][]float32, len(ss)), qcache: map[string][]float32{}}
+	fetchOne := func(q string) []float32 {
 		vs, err := e.embedBatch([]string{q})
 		if err != nil || len(vs) != 1 {
 			return nil
 		}
 		return vs[0]
+	}
+	if strings.HasPrefix(e.version(), "gemini:") {
+		sem.asyncQuery = true
+		sem.embedAsync = fetchOne
+		sem.embed = func(q string) []float32 {
+			return sem.qcache[strings.TrimSpace(q)]
+		}
+	} else {
+		sem.embed = fetchOne
 	}
 	used := map[string][]float32{}
 	type ref struct {
@@ -304,6 +328,28 @@ func (sem *Semantic) Close() {
 	}
 }
 
+func (sem *Semantic) hasQuery(q string) bool {
+	if sem == nil || sem.qcache == nil {
+		return false
+	}
+	_, ok := sem.qcache[strings.TrimSpace(q)]
+	return ok
+}
+
+func (sem *Semantic) setQuery(q string, v []float32) {
+	if sem == nil {
+		return
+	}
+	if sem.qcache == nil {
+		sem.qcache = map[string][]float32{}
+	}
+	q = strings.TrimSpace(q)
+	sem.qcache[q] = v
+	if len(v) > 0 {
+		sem.lastQ, sem.lastV = q, v
+	}
+}
+
 // query embeds q; nil when no known token (nothing to compare). The last
 // query is cached; call it from one goroutine (the UI's).
 func (sem *Semantic) query(q string) []float32 {
@@ -353,8 +399,11 @@ func fetchModelCmd(dir string) error {
 	return nil
 }
 
-// label names the backend for the header: "embedd" or "local" (no vocab).
+// label names the backend for the header: "gemini", "embedd", or "local" (no vocab).
 func (sem *Semantic) label() string {
+	if strings.HasPrefix(sem.backend, "gemini:") {
+		return "gemini"
+	}
 	if strings.HasPrefix(sem.backend, "local:") {
 		return "local"
 	}

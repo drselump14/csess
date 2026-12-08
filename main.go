@@ -26,6 +26,7 @@ var knownProfiles = map[string]string{
 	"default":  filepath.Join(home, ".claude"),
 	"work":     filepath.Join(home, ".claude-work"),
 	"personal": filepath.Join(home, ".claude-personal"),
+	"agy":      filepath.Join(home, ".gemini", "antigravity-cli"),
 }
 
 var (
@@ -33,6 +34,7 @@ var (
 	cMuted   = lipgloss.AdaptiveColor{Light: "#6B6B6B", Dark: "#8A8A8A"}
 	cWork    = lipgloss.AdaptiveColor{Light: "#0A6E8A", Dark: "#6FC8E6"}
 	cPersonl = lipgloss.AdaptiveColor{Light: "#8A5A0A", Dark: "#E6B86F"}
+	cAgy     = lipgloss.AdaptiveColor{Light: "#1E7E5A", Dark: "#7CE0B8"}
 
 	sTitle    = lipgloss.NewStyle().Bold(true)
 	sSelTitle = lipgloss.NewStyle().Bold(true).Foreground(cAccent)
@@ -49,6 +51,8 @@ func profileStyle(name string) lipgloss.Style {
 		return lipgloss.NewStyle().Foreground(cWork)
 	case "personal":
 		return lipgloss.NewStyle().Foreground(cPersonl)
+	case "agy":
+		return lipgloss.NewStyle().Foreground(cAgy)
 	}
 	return sMuted
 }
@@ -80,21 +84,29 @@ type model struct {
 	titleCh chan titleMsg
 	titling int // topics still being named
 
-	pins     Pins
-	pinsPath string
-	since    time.Time       // with an empty search, list only sessions updated since (zero = all)
-	renaming *Session        // ctrl+r: session whose title is being edited
-	sortBy   int             // index into sortModes (ctrl+s)
-	sorting  bool            // the sort picker is open
-	sortPick int             // its cursor
-	pinsOff  bool            // ctrl+g: pinned sessions don't float to the top
-	rename   textinput.Model // the title editor
+	pins          Pins
+	pinsPath      string
+	since         time.Time       // with an empty search, list only sessions updated since (zero = all)
+	renaming      *Session        // ctrl+r: session whose title is being edited
+	sortBy        int             // index into sortModes (ctrl+s)
+	normalMode    bool            // vim normal mode (esc): j/k move cursor
+	sorting       bool            // the sort picker is open
+	sortPick      int             // its cursor
+	pickingAgent  bool            // the agent picker is open (enter)
+	agentPick     int             // its cursor
+	agentMark     int             // agent the selected session last used (• in picker)
+	lastAgent     int             // previous agent index
+	lastAgentPath string          // ~/.local/state/csess/last-agent
+	chosenAgent   string          // selected agent: cwk, cpr, agy
+	pinsOff       bool            // ctrl+g: pinned sessions don't float to the top
+	rename        textinput.Model // the title editor
 
 	// background loading (Init): claude-mem db, then embeddings
 	memPath, memCache string
 	loadSem           func([]*Session) (*Semantic, error) // nil = meaning search off
 	loadStart         time.Time
 	loadLog           string // CSESS_TRACE timings
+	semQuerySeq       int    // debounce counter for async query embeddings
 }
 
 func newModel(all []*Session, profiles []Profile, engine *Engine, sem *Semantic) model {
@@ -358,6 +370,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, waitTitle(m.titleCh)
+	case semDebounceMsg:
+		if msg.seq != m.semQuerySeq || m.sem == nil || !m.sem.asyncQuery || strings.TrimSpace(m.input.Value()) != msg.q {
+			return m, nil
+		}
+		sem, seq, q := m.sem, msg.seq, msg.q
+		return m, func() tea.Msg {
+			return semQueryMsg{seq: seq, q: q, vec: sem.embedAsync(q)}
+		}
+	case semQueryMsg:
+		if m.sem != nil && len(msg.vec) > 0 {
+			m.sem.setQuery(msg.q, msg.vec)
+			if msg.seq == m.semQuerySeq {
+				m.refilter()
+			}
+		}
+		return m, nil
 	case semMsg:
 		m.loadLog += fmt.Sprintf("\ncsess: embeddings   %6.1fms after start", float64(time.Since(m.loadStart).Microseconds())/1000)
 		if msg.err != nil {
@@ -371,7 +399,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.previewd = ""
 		m.refilter()
-		return m, m.startTitles()
+		return m, tea.Batch(m.startTitles(), m.scheduleSemQuery())
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
 		m.vp.Width = max(10, m.w-m.listWidth()-3)
@@ -387,6 +415,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.sorting {
 			return m.updateSort(msg)
+		}
+		if m.pickingAgent {
+			return m.updateAgentPick(msg)
 		}
 		switch msg.String() {
 		case "ctrl+s":
@@ -431,6 +462,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "ctrl+c":
 			return m, tea.Quit
 		case "esc":
+			if !m.normalMode {
+				m.normalMode = true
+				m.input.Blur()
+				return m, nil
+			}
 			if m.input.Value() != "" {
 				m.input.SetValue("")
 				m.refilter()
@@ -449,8 +485,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		case "enter":
 			if len(m.shown) > 0 {
-				m.chosen = m.shown[m.cursor].S
-				return m, tea.Quit
+				m.pickingAgent = true
+				m.agentPick = m.lastAgent
+				if i := sessionAgent(m.shown[m.cursor].S); i >= 0 {
+					m.agentPick = i
+				}
+				m.agentMark = m.agentPick
 			}
 			return m, nil
 		case "up", "ctrl+p", "ctrl+k":
@@ -480,6 +520,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.vp.HalfPageUp()
 			return m, nil
 		}
+		if m.normalMode {
+			switch msg.String() {
+			case "j":
+				m.move(1)
+			case "k":
+				m.move(-1)
+			case "g":
+				m.move(-len(m.shown))
+			case "G":
+				m.move(len(m.shown))
+			case "i", "a", "/":
+				m.normalMode = false
+				return m, m.input.Focus()
+			case "q":
+				return m, tea.Quit
+			}
+			return m, nil
+		}
 	case tea.MouseMsg:
 		var cmd tea.Cmd
 		m.vp, cmd = m.vp.Update(msg)
@@ -492,6 +550,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.note = ""
 		m.cursor, m.offset = 0, 0
 		m.refilter()
+		if sc := m.scheduleSemQuery(); sc != nil {
+			return m, tea.Batch(cmd, sc)
+		}
 	}
 	return m, cmd
 }
@@ -606,6 +667,9 @@ func (m model) View() string {
 		pf = "all"
 	}
 	chip := profileStyle(m.profiles[m.pf]).Bold(true).Render("[" + pf + "]")
+	if m.normalMode {
+		chip += " " + sSelTitle.Render("[NORMAL]")
+	}
 	count := sMuted.Render(fmt.Sprintf("%d/%d", len(m.shown), len(m.all)))
 	status := ""
 	switch {
@@ -646,9 +710,11 @@ func (m model) View() string {
 	body := lipgloss.JoinHorizontal(lipgloss.Top, list, " ", sep, " ", m.vp.View())
 	if m.sorting {
 		body = lipgloss.Place(m.w, m.bodyHeight(), lipgloss.Center, lipgloss.Center, m.sortView())
+	} else if m.pickingAgent {
+		body = lipgloss.Place(m.w, m.bodyHeight(), lipgloss.Center, lipgloss.Center, m.agentView())
 	}
 
-	help := sMuted.Render("↑↓/^n^p move · type to search · tab profile · ^d/^u scroll preview · enter resume · ^o new from summary · ^t pin · ^g pins on top · ^s sort · ^r rename · esc clear/quit")
+	help := sMuted.Render("↑↓/^n^p move · type to search · tab profile · ^d/^u scroll preview · enter resume · ^o new from summary · ^t pin · ^g pins on top · ^s sort · ^r rename · esc normal (j/k, i insert, q quit)")
 	return header + "\n\n" + body + "\n" + ansi.Truncate(help, m.w, "…")
 }
 
@@ -988,12 +1054,13 @@ func envOr(k, def string) string {
 
 func main() {
 	days := flag.Int("days", 14, "list sessions active in the last N days while the search is empty (0 = all); a search always covers all history")
-	profSpec := flag.String("profiles", "work,personal", "comma list of profiles: default, work, personal, or name=dir")
+	profSpec := flag.String("profiles", "work,personal,agy", "comma list of profiles: default, work, personal, agy, or name=dir")
 	showAll := flag.Bool("all", false, "include hidden projects (claude-mem observer sessions)")
 	printOnly := flag.Bool("print", false, "print the resume command instead of running it")
 	openMode := flag.String("open", envOr("CSESS_OPEN", openHere), "where to resume: here (exec in this terminal), kitty-window, kitty-tab, or a sh command run with $CSESS_CMD etc. (env CSESS_OPEN)")
 	useTmux := flag.Bool("tmux", os.Getenv("CSESS_TMUX") != "0", "resume inside a new tmux session (survives the terminal quitting); a session that is already running is focused instead either way (env CSESS_TMUX=0 disables)")
-	semOn := flag.Bool("semantic", true, "also match by meaning with the local embedding model (no network)")
+	semOn := flag.Bool("semantic", true, "also match by meaning with embeddings (Gemini API when -gemini is on, else local)")
+	geminiOn := flag.Bool("gemini", os.Getenv("CSESS_GEMINI") != "0", "use Gemini API (gemini-embedding-001) for -semantic search, falling back to embedd/local (env CSESS_GEMINI=0 disables; key from GEMINI_API_KEY or 1Password)")
 	embeddSock := flag.String("embedd", defaultEmbeddSock(), "embedd service socket for -semantic (env EMBEDD_SOCK; \"\" = don't use it)")
 	modelDir := flag.String("model", defaultModelDir(), "Model2Vec model dir, used in-process when embedd isn't running (env CSESS_MODEL; mailsync's is reused when installed)")
 	indexOnly := flag.Bool("index", false, "embed every session into the vector cache (all days unless -days is given), print a summary, then exit; e.g. after editing the embedd vocab")
@@ -1073,8 +1140,12 @@ func main() {
 	if *noCache {
 		vecPath, memCache = "", ""
 	}
+	geminiKey := ""
+	if *semOn && *geminiOn {
+		geminiKey = resolveGeminiKey(envOr("CSESS_GEMINI_OP", defaultGeminiOPRef))
+	}
 	loadSem := func(ss []*Session) (*Semantic, error) {
-		return LoadSemantic(*embeddSock, *modelDir, vecPath, ss)
+		return LoadSemanticGemini(geminiKey, *embeddSock, *modelDir, vecPath, ss)
 	}
 	if !*semOn {
 		loadSem = nil
@@ -1115,6 +1186,8 @@ func main() {
 	mdl.initEngine = func() tea.Msg { return engineMsg{buildEngine(sessions, snap), 0} }
 	mdl.memPath, mdl.memCache, mdl.loadSem = *memPath, memCache, loadSem
 	mdl.pins, mdl.pinsPath, mdl.since = pins, pinsPath, since
+	mdl.lastAgentPath = defaultLastAgentPath()
+	mdl.lastAgent = loadLastAgent(mdl.lastAgentPath)
 	if *llmConfig != "" && !*noCache {
 		if ends := loadLLMEndpoints(*llmConfig); len(ends) > 0 {
 			mdl.titler = newTitler(ends, defaultTitleCachePath())
@@ -1135,16 +1208,16 @@ func main() {
 	if os.Getenv("CSESS_TRACE") != "" {
 		fmt.Fprintln(os.Stderr, res.(model).loadLog)
 	}
-	s, fresh := res.(model).chosen, res.(model).fresh
+	s, fresh, agent := res.(model).chosen, res.(model).fresh, res.(model).chosenAgent
 	if s == nil {
 		return
 	}
 	if *printOnly {
-		bin, argv, env := sessionCmd(s, fresh)
+		bin, argv, env := sessionCmdForAgent(s, fresh, agent)
 		fmt.Println(shellLine(s, bin, argv, env))
 		return
 	}
-	if err := openSession(*openMode, *useTmux, s, fresh); err != nil {
+	if err := openSessionWithAgent(*openMode, *useTmux, s, fresh, agent); err != nil {
 		fmt.Fprintln(os.Stderr, "csess:", err)
 		os.Exit(1)
 	}
@@ -1183,4 +1256,30 @@ func started(s *Session) time.Time {
 		return s.Updated
 	}
 	return s.Started
+}
+
+type semDebounceMsg struct {
+	seq int
+	q   string
+}
+
+type semQueryMsg struct {
+	seq int
+	q   string
+	vec []float32
+}
+
+func (m *model) scheduleSemQuery() tea.Cmd {
+	if m.sem == nil || !m.sem.asyncQuery {
+		return nil
+	}
+	q := strings.TrimSpace(m.input.Value())
+	if q == "" || m.sem.hasQuery(q) {
+		return nil
+	}
+	m.semQuerySeq++
+	seq := m.semQuerySeq
+	return tea.Tick(220*time.Millisecond, func(time.Time) tea.Msg {
+		return semDebounceMsg{seq: seq, q: q}
+	})
 }

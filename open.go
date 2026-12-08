@@ -115,10 +115,15 @@ func kittyArgs(mode, listen string, s *Session, bin string, argv, env []string) 
 // With fresh, a new session is started from s's claude-mem summary instead
 // (see sessionCmd), even if s is still running.
 func openSession(mode string, useTmux bool, s *Session, fresh bool) error {
-	if st := runningSession(s.ID); st != nil && !fresh {
+	return openSessionWithAgent(mode, useTmux, s, fresh, "")
+}
+
+func openSessionWithAgent(mode string, useTmux bool, s *Session, fresh bool, agent string) error {
+	sameAgent := agent == "" || (agent == "cwk" && s.Profile == "work") || (agent == "cpr" && s.Profile == "personal")
+	if st := runningSession(s.ID); st != nil && !fresh && sameAgent {
 		return focusRunning(st, mode, s)
 	}
-	bin, argv, env := sessionCmd(s, fresh)
+	bin, argv, env := sessionCmdForAgent(s, fresh, agent)
 	tb := ""
 	if useTmux {
 		tb = tmuxBin()
