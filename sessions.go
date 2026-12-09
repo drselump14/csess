@@ -29,7 +29,8 @@ type Session struct {
 	Path       string
 	Title      string // /rename title, else Claude's ai-title (from the opening prompts), else first prompt
 	Named      bool   // Title was set by the user with /rename
-	CWD        string
+	CWD        string // where the session started; resume must run here
+	LastCWD    string // latest cwd seen (shell cd's move it); display only
 	Branch     string
 	Started    time.Time
 	Updated    time.Time
@@ -222,8 +223,11 @@ func parseSession(r io.Reader) (*Session, error) {
 						}
 						s.Updated = t
 					}
-					if s.CWD == "" && l.CWD != "" {
-						s.CWD = l.CWD
+					if l.CWD != "" {
+						if s.CWD == "" {
+							s.CWD = l.CWD
+						}
+						s.LastCWD = l.CWD
 					}
 					if l.GitBranch != "" && l.GitBranch != "HEAD" {
 						s.Branch = l.GitBranch

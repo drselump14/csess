@@ -10,7 +10,7 @@ import (
 )
 
 // indexVersion bumps when the cached Session shape or parse rules change.
-const indexVersion = 4 // 2: aichat summaries removed; 3: Session.Named; 4: Replies, Tools
+const indexVersion = 5 // 2: aichat summaries removed; 3: Session.Named; 4: Replies, Tools; 5: LastCWD
 
 // Index is csess's on-disk cache: parsed sessions keyed by jsonl path,
 // reused while the file's size and mtime are unchanged.

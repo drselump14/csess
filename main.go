@@ -734,7 +734,7 @@ func (m model) renderRow(r Row, sel bool, w int) []string {
 	if s.mem != nil {
 		mark = sSelTitle.Render(" ◆")
 	}
-	where := shortPath(s.CWD)
+	where := s.Where()
 	if t := r.topic(); t != nil { // which session, and where in it
 		where += fmt.Sprintf(" · topic %d/%d of %s", r.Topic+1, len(s.topics), s.Headline())
 	}
@@ -880,6 +880,9 @@ func (m model) renderPreview(r Row, w int) string {
 		}
 	}
 	kv("dir    ", shortPath(s.CWD))
+	if s.Moved() {
+		kv("now in ", shortPath(s.LastCWD))
+	}
 	kv("branch ", s.Branch)
 	kv("started", s.Started.Local().Format("2006-01-02 15:04"))
 	kv("updated", s.Updated.Local().Format("2006-01-02 15:04")+"  ("+relTime(s.Updated)+")")
@@ -956,6 +959,22 @@ func clip(s string, n int) string {
 		return s
 	}
 	return string(r[:n-1]) + "…"
+}
+
+// Moved reports whether the session's cwd changed since it started.
+func (s *Session) Moved() bool { return s.LastCWD != "" && s.LastCWD != s.CWD }
+
+// Where is the row's folder: the start dir, plus where it is now if it
+// moved ("~/a → b" for a subfolder of the start dir, else "~/a → ~/c").
+func (s *Session) Where() string {
+	w := shortPath(s.CWD)
+	if !s.Moved() {
+		return w
+	}
+	if rel, err := filepath.Rel(s.CWD, s.LastCWD); err == nil && !strings.HasPrefix(rel, "..") {
+		return w + " → " + rel
+	}
+	return w + " → " + shortPath(s.LastCWD)
 }
 
 func shortPath(p string) string {

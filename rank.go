@@ -148,7 +148,7 @@ func unitTFs(s *Session) []map[string]*float64 {
 	}
 	tf = map[string]*float64{}
 	add(s.Title, wTitle)
-	add(strings.Join([]string{shortPath(s.CWD), s.Branch, s.Profile, s.ID}, " "), wMeta)
+	add(strings.Join([]string{shortPath(s.CWD), shortPath(s.LastCWD), s.Branch, s.Profile, s.ID}, " "), wMeta)
 	if s.mem != nil {
 		add(s.mem.summaryText(), wMemSum)
 		add(s.mem.obsTitles(), wMemObs)
@@ -435,6 +435,9 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 	fh := map[Row]fields{}
 	for _, s := range e.docs {
 		dir := bitsOf(folderName(s.CWD))
+		if s.Moved() {
+			dir |= bitsOf(folderName(s.LastCWD))
+		}
 		sessName := uint64(0)
 		if s.Named || len(s.topics) == 0 {
 			sessName = bitsOf(s.Title) // a /rename title names every topic
