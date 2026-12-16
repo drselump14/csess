@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -22,19 +21,11 @@ import (
 
 var home, _ = os.UserHomeDir()
 
-var knownProfiles = map[string]string{
-	"default":  filepath.Join(home, ".claude"),
-	"work":     filepath.Join(home, ".claude-work"),
-	"personal": filepath.Join(home, ".claude-personal"),
-	"agy":      filepath.Join(home, ".gemini", "antigravity-cli"),
-}
+var knownProfiles = buildKnownProfiles()
 
 var (
-	cAccent  = lipgloss.AdaptiveColor{Light: "#5A3FC0", Dark: "#B4A2FF"}
-	cMuted   = lipgloss.AdaptiveColor{Light: "#6B6B6B", Dark: "#8A8A8A"}
-	cWork    = lipgloss.AdaptiveColor{Light: "#0A6E8A", Dark: "#6FC8E6"}
-	cPersonl = lipgloss.AdaptiveColor{Light: "#8A5A0A", Dark: "#E6B86F"}
-	cAgy     = lipgloss.AdaptiveColor{Light: "#1E7E5A", Dark: "#7CE0B8"}
+	cAccent = lipgloss.AdaptiveColor{Light: "#5A3FC0", Dark: "#B4A2FF"}
+	cMuted  = lipgloss.AdaptiveColor{Light: "#6B6B6B", Dark: "#8A8A8A"}
 
 	sTitle    = lipgloss.NewStyle().Bold(true)
 	sSelTitle = lipgloss.NewStyle().Bold(true).Foreground(cAccent)
@@ -46,13 +37,8 @@ var (
 )
 
 func profileStyle(name string) lipgloss.Style {
-	switch name {
-	case "work":
-		return lipgloss.NewStyle().Foreground(cWork)
-	case "personal":
-		return lipgloss.NewStyle().Foreground(cPersonl)
-	case "agy":
-		return lipgloss.NewStyle().Foreground(cAgy)
+	if a, ok := agentForProfile(name); ok && a.Color != "" {
+		return lipgloss.NewStyle().Foreground(lipgloss.Color(a.Color))
 	}
 	return sMuted
 }
@@ -101,12 +87,13 @@ type model struct {
 	pinsOff       bool            // ctrl+g: pinned sessions don't float to the top
 	rename        textinput.Model // the title editor
 
-	// background loading (Init): claude-mem db, then embeddings
-	memPath, memCache string
-	loadSem           func([]*Session) (*Semantic, error) // nil = meaning search off
-	loadStart         time.Time
-	loadLog           string // CSESS_TRACE timings
-	semQuerySeq       int    // debounce counter for async query embeddings
+	// background loading (Init): uteke memory, then embeddings
+	utekeCfg    UtekeConfig
+	memCache    string
+	loadSem     func([]*Session) (*Semantic, error) // nil = meaning search off
+	loadStart   time.Time
+	loadLog     string // CSESS_TRACE timings
+	semQuerySeq int    // debounce counter for async query embeddings
 }
 
 func newModel(all []*Session, profiles []Profile, engine *Engine, sem *Semantic) model {
@@ -119,7 +106,7 @@ func newModel(all []*Session, profiles []Profile, engine *Engine, sem *Semantic)
 	for _, p := range profiles {
 		pf = append(pf, p.Name)
 	}
-	m := model{all: all, profiles: pf, input: ti, engine: engine, sem: sem, loadStart: time.Now(), pins: Pins{}}
+	m := model{all: all, profiles: pf, input: ti, engine: engine, sem: sem, loadStart: time.Now(), pins: Pins{}, pinsOff: true}
 	m.refilter()
 	return m
 }
@@ -278,15 +265,14 @@ func (m *model) startTitles() tea.Cmd {
 
 func (m model) Init() tea.Cmd { return tea.Batch(textinput.Blink, m.readMem(), m.initEngine) }
 
-// readMem re-reads the claude-mem db off the UI goroutine (it only reads
-// session ids) and refreshes the cache file.
+// readMem re-reads uteke off the UI goroutine and refreshes the cache file.
 func (m model) readMem() tea.Cmd {
-	if m.memPath == "" {
+	if m.utekeCfg.BaseURL == "" {
 		return func() tea.Msg { return memMsg{} }
 	}
-	ss, path, cache := m.all, m.memPath, m.memCache
+	ss, cfg, cache := m.all, m.utekeCfg, m.memCache
 	return func() tea.Msg {
-		ms, err := ReadMem(path, ss)
+		ms, err := ReadUteke(cfg, ss)
 		if err == nil && ms != nil && cache != "" {
 			saveMemCache(cache, ms)
 		}
@@ -331,10 +317,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case memMsg:
-		m.loadLog += fmt.Sprintf("csess: claude-mem db %6.1fms after start", float64(time.Since(m.loadStart).Microseconds())/1000)
+		m.loadLog += fmt.Sprintf("csess: uteke %6.1fms after start", float64(time.Since(m.loadStart).Microseconds())/1000)
 		switch {
 		case msg.err != nil:
-			m.note = "claude-mem ignored: " + msg.err.Error()
+			m.note = "uteke ignored: " + msg.err.Error()
 		case msg.ms != nil:
 			changed := false
 			for _, s := range m.all {
@@ -425,18 +411,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "ctrl+g":
 			m.pinsOff = !m.pinsOff
-			var cur Row
-			if len(m.shown) > 0 {
-				cur = m.shown[m.cursor]
-			}
+			m.cursor, m.offset = 0, 0
 			m.refilter()
-			for i, x := range m.shown { // list reordered: follow the row
-				if x == cur {
-					m.cursor = i
-					break
-				}
-			}
-			m.clampOffset()
 			m.syncPreview()
 			return m, nil
 		case "ctrl+t":
@@ -478,7 +454,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if m.shown[m.cursor].S.mem == nil {
-				m.note = "no claude-mem summary for this session; enter resumes it"
+				m.note = "no uteke summary for this session; enter resumes it"
 				return m, nil
 			}
 			m.chosen, m.fresh = m.shown[m.cursor].S, true
@@ -916,7 +892,7 @@ func (m model) renderPreview(r Row, w int) string {
 
 	if s.mem != nil {
 		l := s.mem.Latest()
-		b.WriteString("\n" + sHeading.Render("claude-mem") + sMuted.Render(fmt.Sprintf("  %d summaries · %d observations · ^o new session from this", len(s.mem.Summaries), len(s.mem.Obs))) + "\n")
+		b.WriteString("\n" + sHeading.Render("uteke") + sMuted.Render(fmt.Sprintf("  %d summaries · %d observations · ^o new session from this", len(s.mem.Summaries), len(s.mem.Obs))) + "\n")
 		sec := func(k, v string) {
 			if v != "" {
 				b.WriteString(wrap.Render(sTitle.Render(k)+" "+clip(oneLine(v), 600)) + "\n")
@@ -1023,20 +999,26 @@ func parseProfiles(spec string) ([]Profile, error) {
 
 // resumeCmd returns argv, env and dir to resume s with its own profile.
 func resumeCmd(s *Session) (string, []string, []string) {
-	bin, err := exec.LookPath("claude")
-	if err != nil {
-		bin = filepath.Join(home, ".local", "bin", "claude")
+	return resumeWith(s.Profile, s.ID, s.ProfileDir)
+}
+
+// resumeWith builds the resume command for a profile from the shared registry.
+// Claude sessions get CLAUDE_CONFIG_DIR; agy/opencode strip it and use the
+// agent's own resume template.
+func resumeWith(profile, id, profileDir string) (string, []string, []string) {
+	spec, ok := agentForProfile(profile)
+	if !ok {
+		spec = agentSpec{Kind: "claude", Resume: []string{"claude", "--resume", "{id}"}, ConfigDir: profileDir}
 	}
-	var env []string
-	for _, e := range os.Environ() {
-		if !strings.HasPrefix(e, "CLAUDE_CONFIG_DIR=") {
-			env = append(env, e)
-		}
+	if len(spec.Resume) == 0 {
+		spec.Resume = []string{"claude", "--resume", "{id}"}
 	}
-	if filepath.Clean(s.ProfileDir) != filepath.Clean(knownProfiles["default"]) {
-		env = append(env, "CLAUDE_CONFIG_DIR="+s.ProfileDir)
-	}
-	return bin, []string{"claude", "--resume", s.ID}, env
+	return resolveBin(spec.Resume[0]), fillTemplate(spec.Resume, id, ""), agentEnv(spec)
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
 }
 
 // sessionCmd is resumeCmd, or with fresh a new claude in the same profile and
@@ -1073,7 +1055,7 @@ func envOr(k, def string) string {
 
 func main() {
 	days := flag.Int("days", 14, "list sessions active in the last N days while the search is empty (0 = all); a search always covers all history")
-	profSpec := flag.String("profiles", "work,personal,agy", "comma list of profiles: default, work, personal, agy, or name=dir")
+	profSpec := flag.String("profiles", defaultProfilesSpec(), "comma list of profiles from ~/.config/agents.json (or name=dir)")
 	showAll := flag.Bool("all", false, "include hidden projects (claude-mem observer sessions)")
 	printOnly := flag.Bool("print", false, "print the resume command instead of running it")
 	openMode := flag.String("open", envOr("CSESS_OPEN", openHere), "where to resume: here (exec in this terminal), kitty-window, kitty-tab, or a sh command run with $CSESS_CMD etc. (env CSESS_OPEN)")
@@ -1085,7 +1067,8 @@ func main() {
 	indexOnly := flag.Bool("index", false, "embed every session into the vector cache (all days unless -days is given), print a summary, then exit; e.g. after editing the embedd vocab")
 	fetchModel := flag.Bool("fetch-model", false, "download the embedding model (~530 MB, pinned, SHA-256 checked) into "+shortPath(ownModelDir())+", then exit")
 	llmConfig := flag.String("llm-config", defaultLLMConfig(), "YAML whose summary: block lists the local model endpoints that name topics (mailsync's config; env CSESS_LLM_CONFIG; \"\" = first-prompt titles only)")
-	memPath := flag.String("mem", defaultMemPath(), "claude-mem db to read summaries/observations from (\"\" = off; env CSESS_MEM_DB)")
+	utekeCfg := defaultUtekeConfig()
+	utekeURL := flag.String("uteke", utekeCfg.BaseURL, "uteke base URL to read summaries/observations from (\"\" = off; env CSESS_UTEKE_URL)")
 	noCache := flag.Bool("no-cache", false, "ignore and don't write the index at "+shortPath(defaultIndexPath()))
 	flag.Usage = func() {
 		o := flag.CommandLine.Output()
@@ -1170,10 +1153,17 @@ func main() {
 		loadSem = nil
 	}
 
+	if *utekeURL == "" {
+		utekeCfg.BaseURL = ""
+	} else {
+		utekeCfg.BaseURL = normalizeUtekeURL(*utekeURL)
+	}
 	if *indexOnly {
-		if *memPath != "" {
-			if _, err := LoadMem(*memPath, sessions); err != nil {
-				fmt.Fprintln(os.Stderr, "csess: claude-mem (ignored):", err)
+		if utekeCfg.BaseURL != "" {
+			if ms, err := ReadUteke(utekeCfg, sessions); err != nil {
+				fmt.Fprintln(os.Stderr, "csess: uteke (ignored):", err)
+			} else if ms != nil {
+				attachMem(sessions, ms)
 			}
 		}
 		sem, err := loadSem(sessions)
@@ -1196,14 +1186,14 @@ func main() {
 
 	// The TUI starts from caches; the claude-mem db (slow when cold) and the
 	// embeddings load behind it, see model.Init.
-	if *memPath != "" && memCache != "" {
+	if utekeCfg.BaseURL != "" && memCache != "" {
 		attachMem(sessions, loadMemCache(memCache))
 	}
 	trace("mem cache")
 	mdl := newModel(sessions, profiles, nil, nil)
 	snap := snapshot(sessions)
 	mdl.initEngine = func() tea.Msg { return engineMsg{buildEngine(sessions, snap), 0} }
-	mdl.memPath, mdl.memCache, mdl.loadSem = *memPath, memCache, loadSem
+	mdl.utekeCfg, mdl.memCache, mdl.loadSem = utekeCfg, memCache, loadSem
 	mdl.pins, mdl.pinsPath, mdl.since = pins, pinsPath, since
 	mdl.lastAgentPath = defaultLastAgentPath()
 	mdl.lastAgent = loadLastAgent(mdl.lastAgentPath)

@@ -21,7 +21,7 @@ type agyMeta struct {
 }
 
 func isAgyProfile(p Profile) bool {
-	if p.Name == "agy" {
+	if profileKind(p.Name) == "agy" {
 		return true
 	}
 	fi, err := os.Stat(filepath.Join(p.Dir, "brain"))

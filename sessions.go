@@ -323,7 +323,12 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 	var jobs []job
 	seen := map[string]bool{}
 	var dirs []string
+	var extra []*Session
 	for _, p := range profiles {
+		if isOpencodeProfile(p) {
+			extra = append(extra, loadOpencodeSessions(p, opt)...)
+			continue
+		}
 		if isAgyProfile(p) {
 			meta := loadAgyMeta(p.Dir)
 			brainDir := filepath.Join(p.Dir, "brain")
@@ -428,6 +433,7 @@ func Scan(profiles []Profile, opt ScanOptions) []*Session {
 			res = append(res, s)
 		}
 	}
+	res = append(res, extra...)
 	sort.Slice(res, func(a, b int) bool { return res[a].Updated.After(res[b].Updated) })
 	return res
 }

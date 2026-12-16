@@ -1,8 +1,8 @@
 # csess
 
-Search recent Claude Code sessions across profiles (`~/.claude-work`, `~/.claude-personal`, …), preview what each one was about, and resume it with the right `CLAUDE_CONFIG_DIR` and working directory.
+Search recent Claude Code, Antigravity, and opencode sessions across profiles (`~/.claude-work`, `~/.claude-personal`, …), preview what each one was about, and resume it with the right `CLAUDE_CONFIG_DIR` and working directory.
 
-Data comes straight from the session `.jsonl` files: the AI title (or `/rename` title), cwd, branch, every prompt, Claude's replies, and the files it read or edited and the commands it ran. Search is local and ranked, by keywords and by meaning (a local embedding model, as in mailsync). Nothing leaves the machine.
+Data comes straight from the session `.jsonl` files: the AI title (or `/rename` title), cwd, branch, every prompt, Claude's replies, and the files it read or edited and the commands it ran. opencode sessions are read from its `~/.local/share/opencode/opencode.db` instead. Search is local and ranked, by keywords and by meaning (a local embedding model, as in mailsync). Nothing leaves the machine.
 
 ## Build
 
@@ -10,10 +10,13 @@ Data comes straight from the session `.jsonl` files: the AI title (or `/rename` 
 
 ## Use
 
-    csess                       # work + personal; lists the last 14 days, searches all history
+    csess                       # default profiles; lists the last 14 days, searches all history
     csess -days 0               # list all history too
     csess -profiles default,work,personal
     csess -profiles work,lab=~/.claude-lab
+
+Agents and profiles come from `~/.config/agents.json`, with `~/.config/csess/agents.json` merged on top (same `id` overrides, field by field); set `AGENTS_CONFIG` / `AGENTS_LOCAL_CONFIG` to point elsewhere. Add an entry to add an agent, `"exclude": ["id"]` or `"enabled": false` to drop one, and `-profiles` to override the default list.
+
     csess -all                  # include claude-mem observer sessions
     csess -print                # print the resume command instead of running it
     csess -open kitty-window    # resume in a new kitty OS window (also: kitty-tab)
@@ -35,7 +38,7 @@ Data comes straight from the session `.jsonl` files: the AI title (or `/rename` 
 | ctrl+t | pin / unpin the selected session |
 | ctrl+r | rename it (enter saves, esc cancels) |
 | ctrl+s | sort picker: relevance (default), last active newest/oldest, started, name, folder, most prompts. ↑↓ + enter, or 1–7; the header shows `↕ <order>` when not relevance |
-| ctrl+g | pins on top on/off: off, pinned sessions sort like the rest (still marked 📌; header shows `📌off`) |
+| ctrl+g | pins on top on/off: off (default), pinned sessions sort like the rest (still marked 📌; header shows `📌off`) |
 | esc | clear search, then quit |
 
 The TUI draws on stderr, so `csess -print | pbcopy` works.

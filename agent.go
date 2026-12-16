@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -12,15 +11,22 @@ import (
 )
 
 type agentChoice struct {
-	id   string // "cwk", "cpr", "agy"
+	id   string // agent id from ~/.config/agents.json ("cwk", "cpr", "agy", "opencode")
 	name string
 }
 
-var agentChoices = []agentChoice{
-	{"cwk", "Claude (work)"},
-	{"cpr", "Claude (personal)"},
-	{"agy", "Antigravity"},
-}
+// agentChoices is built from the shared registry so adding an agent is a config
+// edit, not a code change.
+var agentChoices = func() []agentChoice {
+	out := make([]agentChoice, 0, len(agents))
+	for _, a := range agents {
+		out = append(out, agentChoice{id: a.ID, name: a.Name})
+	}
+	if len(out) == 0 {
+		return []agentChoice{{"cwk", "Claude (work)"}}
+	}
+	return out
+}()
 
 func defaultLastAgentPath() string {
 	return filepath.Join(home, ".local", "state", "csess", "last-agent")
@@ -46,9 +52,12 @@ func sessionAgent(s *Session) int {
 	if s == nil {
 		return -1
 	}
-	id := map[string]string{"work": "cwk", "personal": "cpr", "agy": "agy"}[s.Profile]
-	for i, a := range agentChoices {
-		if a.id == id {
+	a, ok := agentForProfile(s.Profile)
+	if !ok {
+		return -1
+	}
+	for i, c := range agentChoices {
+		if c.id == a.ID {
 			return i
 		}
 	}
@@ -101,14 +110,14 @@ func (m model) agentView() string {
 		if i == m.agentMark {
 			mark = "• "
 		}
-		line := fmt.Sprintf("%s%d  %-4s %s", mark, i+1, a.id, a.name)
+		line := fmt.Sprintf("%s%d  %-8s %s", mark, i+1, a.id, a.name)
 		if i == m.agentPick {
 			lines = append(lines, sBar.Render("▌")+sSelTitle.Render(line))
 		} else {
 			lines = append(lines, " "+line)
 		}
 	}
-	lines = append(lines, "", sMuted.Render("↑↓ move · enter/1-3 pick · esc cancel"))
+	lines = append(lines, "", sMuted.Render(fmt.Sprintf("↑↓ move · enter/1-%d pick · esc cancel", len(agentChoices))))
 	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("8")).
 		Padding(0, 2).Render(strings.Join(lines, "\n"))
 }
@@ -118,57 +127,25 @@ func sessionCmdForAgent(s *Session, fresh bool, agent string) (string, []string,
 	if agent == "" {
 		return sessionCmd(s, fresh)
 	}
-	if agent == "agy" {
-		bin, err := exec.LookPath("agy")
-		if err != nil {
-			bin = filepath.Join(home, ".nix-profile", "bin", "agy")
-		}
-		var env []string
-		for _, e := range os.Environ() {
-			if !strings.HasPrefix(e, "CLAUDE_CONFIG_DIR=") {
-				env = append(env, e)
-			}
-		}
-		argv := []string{"agy"}
-		if !fresh && s.Profile == "agy" && s.ID != "" {
-			argv = []string{"agy", "-r", s.ID}
-		} else if hp := handoffPrompt(s); hp != "" {
-			argv = []string{"agy", "-i", hp}
-		}
-		return bin, argv, env
+	spec, ok := agentByID(agent)
+	if !ok || len(spec.Resume) == 0 {
+		return sessionCmd(s, fresh)
 	}
-
-	// cwk / cpr -> map to target Claude profile dir
-	targetDir := s.ProfileDir
-	switch agent {
-	case "cwk":
-		targetDir = knownProfiles["work"]
-	case "cpr":
-		targetDir = knownProfiles["personal"]
+	bin := resolveBin(spec.Resume[0])
+	env := agentEnv(spec)
+	// Same agent + same profile: resume the session. Otherwise start fresh with a
+	// handoff prompt describing what the session was doing.
+	same := s.Profile == spec.Profile
+	if spec.Kind == "claude" && s.ProfileDir != "" {
+		same = filepath.Clean(spec.ConfigDir) == filepath.Clean(s.ProfileDir)
 	}
-
-	bin, err := exec.LookPath("claude")
-	if err != nil {
-		bin = filepath.Join(home, ".local", "bin", "claude")
+	if !fresh && same && s.ID != "" {
+		return bin, fillTemplate(spec.Resume, s.ID, ""), env
 	}
-	var env []string
-	for _, e := range os.Environ() {
-		if !strings.HasPrefix(e, "CLAUDE_CONFIG_DIR=") {
-			env = append(env, e)
-		}
+	if hp := handoffPrompt(s); hp != "" && len(spec.Prompt) > 0 {
+		return resolveBin(spec.Prompt[0]), fillTemplate(spec.Prompt, s.ID, hp), env
 	}
-	if filepath.Clean(targetDir) != filepath.Clean(knownProfiles["default"]) {
-		env = append(env, "CLAUDE_CONFIG_DIR="+targetDir)
-	}
-
-	sameProfile := s.Profile != "agy" && filepath.Clean(targetDir) == filepath.Clean(s.ProfileDir)
-	if !fresh && sameProfile {
-		return bin, []string{"claude", "--resume", s.ID}, env
-	}
-	if hp := handoffPrompt(s); hp != "" {
-		return bin, []string{"claude", hp}, env
-	}
-	return bin, []string{"claude"}, env
+	return bin, []string{spec.Resume[0]}, env
 }
 
 // handoffPrompt builds a cross-agent continuation prompt: claude-mem summary
@@ -185,8 +162,8 @@ func handoffPrompt(s *Session) string {
 		return ""
 	}
 	origin := "Claude Code"
-	if s.Profile == "agy" {
-		origin = "Antigravity"
+	if a, ok := agentForProfile(s.Profile); ok && a.Kind != "claude" {
+		origin = a.Name
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Continue the work of an earlier %s session %q (id %s).", origin, s.Headline(), s.ID)

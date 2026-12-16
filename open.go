@@ -119,7 +119,12 @@ func openSession(mode string, useTmux bool, s *Session, fresh bool) error {
 }
 
 func openSessionWithAgent(mode string, useTmux bool, s *Session, fresh bool, agent string) error {
-	sameAgent := agent == "" || (agent == "cwk" && s.Profile == "work") || (agent == "cpr" && s.Profile == "personal")
+	sameAgent := agent == ""
+	if agent != "" {
+		if a, ok := agentByID(agent); ok {
+			sameAgent = a.Profile == s.Profile || s.Profile == ""
+		}
+	}
 	if st := runningSession(s.ID); st != nil && !fresh && sameAgent {
 		return focusRunning(st, mode, s)
 	}
@@ -199,7 +204,7 @@ func openCustom(mode string, s *Session, bin string, argv, env []string) error {
 
 func verb(fresh bool) string {
 	if fresh {
-		return "continuing (new session from claude-mem summary of)"
+		return "continuing (new session from uteke summary of)"
 	}
 	return "resuming"
 }
