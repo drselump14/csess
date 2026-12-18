@@ -4,6 +4,8 @@ package main
 import (
 	"flag"
 	"fmt"
+	"hash/fnv"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -41,6 +43,59 @@ func profileStyle(name string) lipgloss.Style {
 		return lipgloss.NewStyle().Foreground(lipgloss.Color(a.Color))
 	}
 	return sMuted
+}
+
+// badgeColors are for accounts with no color in the agent registry.
+var badgeColors = []string{"#2563EB", "#BE185D", "#15803D", "#A16207", "#7E22CE", "#0E7490"}
+
+// accountBadge is the account name on its own color, padded to at least w
+// columns so titles line up. The name is never cut.
+func accountBadge(name string, w int) string {
+	bg := ""
+	if a, ok := agentForProfile(name); ok {
+		bg = a.Color
+	}
+	if bg == "" {
+		h := fnv.New32a()
+		h.Write([]byte(name))
+		bg = badgeColors[h.Sum32()%uint32(len(badgeColors))]
+	}
+	label := " " + name + " "
+	label += strings.Repeat(" ", max(0, w-lipgloss.Width(label)))
+	return lipgloss.NewStyle().Bold(true).Background(lipgloss.Color(bg)).Foreground(badgeText(bg)).Render(label)
+}
+
+// badgeText is black or white, whichever contrasts more with the #RRGGBB bg.
+func badgeText(bg string) lipgloss.Color {
+	var rgb [3]uint8
+	if _, err := fmt.Sscanf(bg, "#%02x%02x%02x", &rgb[0], &rgb[1], &rgb[2]); err != nil {
+		return "#FFFFFF"
+	}
+	var l float64
+	for i, weight := range []float64{0.2126, 0.7152, 0.0722} {
+		c := float64(rgb[i]) / 255
+		if c <= 0.04045 {
+			c /= 12.92
+		} else {
+			c = math.Pow((c+0.055)/1.055, 2.4)
+		}
+		l += weight * c
+	}
+	if l > 0.179 {
+		return "#000000"
+	}
+	return "#FFFFFF"
+}
+
+// badgeWidth fits the longest account name in use.
+func (m model) badgeWidth() int {
+	w := 0
+	for _, p := range m.profiles {
+		if p != "" && p != pinnedFilter {
+			w = max(w, lipgloss.Width(p)+2)
+		}
+	}
+	return w
 }
 
 type model struct {
@@ -740,29 +795,23 @@ func (m model) renderRow(r Row, sel bool, w int) []string {
 		bar = sBar.Render("▌ ")
 		ts = sSelTitle
 	}
-	title := ts.Render(ansi.Truncate(r.Title(), w-3, "…"))
-	if _, ok := m.pins[s.ID]; ok {
-		title = "📌 " + ts.Render(ansi.Truncate(r.Title(), w-6, "…"))
+	full := !m.previewVisible()
+	text := r.Title()
+	if tp := r.topic(); tp != nil && full {
+		text += fmt.Sprintf(" (topic %d/%d)", r.Topic+1, len(s.topics))
 	}
+	// The account leads the row and keeps its width; the title gives way.
+	lead := accountBadge(s.Profile, m.badgeWidth()) + " "
+	if _, ok := m.pins[s.ID]; ok {
+		lead += "📌 "
+	}
+	title := lead + ts.Render(ansi.Truncate(text, max(1, w-3-lipgloss.Width(lead)), "…"))
 	mark := ""
 	if s.mem != nil {
-		mark = sSelTitle.Render(" ◆")
+		mark = sSelTitle.Render("◆ ")
 	}
-	where := s.Where()
-	if t := r.topic(); t != nil { // which session, and where in it
-		where += fmt.Sprintf(" · topic %d/%d of %s", r.Topic+1, len(s.topics), s.Headline())
-	}
-	meta := profileStyle(s.Profile).Render(s.Profile) + mark + sMuted.Render(" · "+relTime(s.Updated)+" · "+where)
-	if !m.previewVisible() { // full width: title, then meta and the match on one muted line
-		t := r.Title()
-		if tp := r.topic(); tp != nil {
-			t += fmt.Sprintf(" (topic %d/%d)", r.Topic+1, len(s.topics))
-		}
-		title = ts.Render(ansi.Truncate(t, w-3, "…"))
-		if _, ok := m.pins[s.ID]; ok {
-			title = "📌 " + ts.Render(ansi.Truncate(t, w-6, "…"))
-		}
-		meta := "  " + profileStyle(s.Profile).Render(s.Profile) + mark + sMuted.Render(" · "+shortAge(s.Updated)+" · "+dirLabel(s))
+	if full { // title, then meta and the match on one muted line
+		meta := "  " + mark + sMuted.Render(shortAge(s.Updated)+" · "+dirLabel(s))
 		meta = ansi.Truncate(meta, (w-3)/2, "…")
 		line2 := meta
 		if why := m.whyLine(r, w-3-lipgloss.Width(meta)-3); why != "" {
@@ -770,6 +819,11 @@ func (m model) renderRow(r Row, sel bool, w int) []string {
 		}
 		return []string{bar + title, bar + line2, ""}
 	}
+	where := s.Where()
+	if t := r.topic(); t != nil { // which session, and where in it
+		where += fmt.Sprintf(" · topic %d/%d of %s", r.Topic+1, len(s.topics), s.Headline())
+	}
+	meta := mark + sMuted.Render(relTime(s.Updated)+" · "+where)
 	return []string{
 		bar + title,
 		bar + m.whyLine(r, w-3),
@@ -904,7 +958,7 @@ func (m model) renderPreview(r Row, w int) string {
 	if t, ok := m.pins[s.ID]; ok {
 		pin = sSelTitle.Render("📌 pinned ") + sMuted.Render(relTime(t)+" · ")
 	}
-	b.WriteString(pin + profileStyle(s.Profile).Render(s.Profile) + sMuted.Render(" · "+s.ID) + "\n")
+	b.WriteString(pin + accountBadge(s.Profile, 0) + sMuted.Render(" · "+s.ID) + "\n")
 	kv := func(k, v string) {
 		if v != "" {
 			b.WriteString(wrap.Render(sMuted.Render(k+" ")+v) + "\n")
