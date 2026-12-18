@@ -302,7 +302,7 @@ func inChunks(db *sql.DB, ids []string, query string, row func(*sql.Rows) error)
 func freshPrompt(s *Session) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Continue the work of an earlier Claude Code session %q (id %s, %s).\n", s.Title, s.ID, relTime(s.Updated))
-	b.WriteString("Below is claude-mem's summary of it. The full transcript is at " + s.Path + " if you need detail.\n")
+	b.WriteString("Below is Uteke's summary of it. The full transcript is at " + s.Path + " if you need detail.\n")
 	l := s.mem.Latest()
 	sec := func(k, v string) {
 		if v != "" {
