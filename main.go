@@ -85,6 +85,7 @@ type model struct {
 	lastAgentPath string          // ~/.local/state/csess/last-agent
 	chosenAgent   string          // selected agent: cwk, cpr, agy
 	pinsOff       bool            // ctrl+g: pinned sessions don't float to the top
+	showPreview   bool            // ctrl+e: the preview pane (off: rows take the full width)
 	rename        textinput.Model // the title editor
 
 	// background loading (Init): uteke memory, then embeddings
@@ -106,7 +107,7 @@ func newModel(all []*Session, profiles []Profile, engine *Engine, sem *Semantic)
 	for _, p := range profiles {
 		pf = append(pf, p.Name)
 	}
-	m := model{all: all, profiles: pf, input: ti, engine: engine, sem: sem, loadStart: time.Now(), pins: Pins{}, pinsOff: true}
+	m := model{all: all, profiles: pf, input: ti, engine: engine, sem: sem, loadStart: time.Now(), pins: Pins{}, pinsOff: true, showPreview: true}
 	m.refilter()
 	return m
 }
@@ -159,12 +160,39 @@ func (m *model) refilter() {
 
 const pinnedFilter = "📌" // the tab filter cycle's pinned-only entry
 
-const rowLines = 4 // title, why/what, meta, gap
+// minPreviewWidth is the narrowest terminal that still shows the preview
+// pane; below it ctrl+e has no effect and rows keep the full width.
+const minPreviewWidth = 110
 
-func (m model) listWidth() int  { return max(34, m.w*2/5) }
+func (m model) previewVisible() bool { return m.showPreview && m.w >= minPreviewWidth }
+
+// rowLines: with the preview, title / why / meta / gap; without it
+// title / meta + why / gap.
+func (m model) rowLines() int {
+	if m.previewVisible() {
+		return 4
+	}
+	return 3
+}
+
+func (m model) listWidth() int {
+	if !m.previewVisible() {
+		return m.w
+	}
+	return max(34, m.w*2/5)
+}
 func (m model) bodyHeight() int { return max(1, m.h-3) }
 func (m model) visibleRows() int {
-	return max(1, m.bodyHeight()/rowLines)
+	return max(1, m.bodyHeight()/m.rowLines())
+}
+
+// layout sizes the preview for the current width and toggle.
+func (m *model) layout() {
+	m.vp.Width = max(10, m.w-m.listWidth()-3)
+	m.vp.Height = m.bodyHeight()
+	m.previewd = ""
+	m.clampOffset()
+	m.syncPreview()
 }
 
 func (m *model) clampOffset() {
@@ -181,7 +209,7 @@ func (m *model) clampOffset() {
 }
 
 func (m *model) syncPreview() {
-	if m.w == 0 {
+	if m.w == 0 || !m.previewVisible() {
 		return
 	}
 	if len(m.shown) == 0 {
@@ -388,12 +416,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.startTitles(), m.scheduleSemQuery())
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
-		m.vp.Width = max(10, m.w-m.listWidth()-3)
-		m.vp.Height = m.bodyHeight()
 		m.input.Width = max(10, m.w-30)
-		m.previewd = ""
-		m.clampOffset()
-		m.syncPreview()
+		m.layout()
 		return m, nil
 	case tea.KeyMsg:
 		if m.renaming != nil {
@@ -408,6 +432,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "ctrl+s":
 			m.sorting, m.sortPick = true, m.sortBy
+			return m, nil
+		case "ctrl+e":
+			m.showPreview = !m.showPreview
+			m.layout()
 			return m, nil
 		case "ctrl+g":
 			m.pinsOff = !m.pinsOff
@@ -515,6 +543,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	case tea.MouseMsg:
+		if !m.previewVisible() {
+			return m, nil
+		}
 		var cmd tea.Cmd
 		m.vp, cmd = m.vp.Update(msg)
 		return m, cmd
@@ -682,15 +713,22 @@ func (m model) View() string {
 	}
 	list := lipgloss.NewStyle().Width(lw).Height(m.bodyHeight()).MaxHeight(m.bodyHeight()).
 		Render(strings.Join(rows, "\n"))
-	sep := sMuted.Render(strings.Repeat("│\n", m.bodyHeight()-1) + "│")
-	body := lipgloss.JoinHorizontal(lipgloss.Top, list, " ", sep, " ", m.vp.View())
+	body := list
+	if m.previewVisible() {
+		sep := sMuted.Render(strings.Repeat("│\n", m.bodyHeight()-1) + "│")
+		body = lipgloss.JoinHorizontal(lipgloss.Top, list, " ", sep, " ", m.vp.View())
+	}
 	if m.sorting {
 		body = lipgloss.Place(m.w, m.bodyHeight(), lipgloss.Center, lipgloss.Center, m.sortView())
 	} else if m.pickingAgent {
 		body = lipgloss.Place(m.w, m.bodyHeight(), lipgloss.Center, lipgloss.Center, m.agentView())
 	}
 
-	help := sMuted.Render("↑↓/^n^p move · type to search · tab profile · ^d/^u scroll preview · enter resume · ^o new from summary · ^t pin · ^g pins on top · ^s sort · ^r rename · esc normal (j/k, i insert, q quit)")
+	pv := "^e preview"
+	if m.previewVisible() {
+		pv = "^e hide preview · ^d/^u scroll it"
+	}
+	help := sMuted.Render("↑↓/^n^p move · type to search · tab profile · " + pv + " · enter resume · ^o new from summary · ^t pin · ^g pins on top · ^s sort · ^r rename · esc normal (j/k, i insert, q quit)")
 	return header + "\n\n" + body + "\n" + ansi.Truncate(help, m.w, "…")
 }
 
@@ -715,6 +753,23 @@ func (m model) renderRow(r Row, sel bool, w int) []string {
 		where += fmt.Sprintf(" · topic %d/%d of %s", r.Topic+1, len(s.topics), s.Headline())
 	}
 	meta := profileStyle(s.Profile).Render(s.Profile) + mark + sMuted.Render(" · "+relTime(s.Updated)+" · "+where)
+	if !m.previewVisible() { // full width: title, then meta and the match on one muted line
+		t := r.Title()
+		if tp := r.topic(); tp != nil {
+			t += fmt.Sprintf(" (topic %d/%d)", r.Topic+1, len(s.topics))
+		}
+		title = ts.Render(ansi.Truncate(t, w-3, "…"))
+		if _, ok := m.pins[s.ID]; ok {
+			title = "📌 " + ts.Render(ansi.Truncate(t, w-6, "…"))
+		}
+		meta := "  " + profileStyle(s.Profile).Render(s.Profile) + mark + sMuted.Render(" · "+shortAge(s.Updated)+" · "+dirLabel(s))
+		meta = ansi.Truncate(meta, (w-3)/2, "…")
+		line2 := meta
+		if why := m.whyLine(r, w-3-lipgloss.Width(meta)-3); why != "" {
+			line2 += "   " + why
+		}
+		return []string{bar + title, bar + line2, ""}
+	}
 	return []string{
 		bar + title,
 		bar + m.whyLine(r, w-3),
@@ -958,6 +1013,27 @@ func shortPath(p string) string {
 		return "~" + p[len(home):]
 	}
 	return p
+}
+
+// shortAge is relTime for the aligned list column: now, 7m, 2h, 3d, Jan 2.
+func shortAge(t time.Time) string {
+	return strings.TrimSuffix(strings.Replace(relTime(t), "just now", "now", 1), " ago")
+}
+
+// dirLabel is the session's folder for the list column: the last path
+// element (where it ended up, if it moved), "tmp" for temp dirs.
+func dirLabel(s *Session) string {
+	d := s.CWD
+	if s.Moved() {
+		d = s.LastCWD
+	}
+	if strings.HasPrefix(d, "/private/var/folders/") || strings.HasPrefix(d, "/var/folders/") || strings.HasPrefix(d, os.TempDir()) || strings.HasPrefix(d, "/tmp/") {
+		return "tmp"
+	}
+	if d == home {
+		return "~"
+	}
+	return filepath.Base(d)
 }
 
 func relTime(t time.Time) string {

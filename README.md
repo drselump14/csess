@@ -32,7 +32,8 @@ Agents and profiles come from `~/.config/agents.json`, with `~/.config/csess/age
 | type | local ranked search (see below) |
 | ↑ ↓ / ctrl+p ctrl+n | move |
 | tab / shift+tab | cycle filter: all → 📌 pinned → work → personal |
-| ctrl+d / ctrl+u, mouse wheel | scroll preview |
+| ctrl+e | show / hide the preview pane (shown by default). Hidden, rows take the full width: title, then profile · age · folder and the match. Only drawn on terminals 110+ columns wide (`end` still jumps to the end of the search) |
+| ctrl+d / ctrl+u, mouse wheel | scroll preview (when shown) |
 | enter | `cd <session cwd>` and `exec claude --resume <id>` with that profile's `CLAUDE_CONFIG_DIR` |
 | ctrl+o | new session from the claude-mem summary (◆ sessions only), see below |
 | ctrl+t | pin / unpin the selected session |
@@ -49,9 +50,11 @@ The TUI draws on stderr, so `csess -print | pbcopy` works.
     prompt 52: also ask me where did i sleep                       ← with a query: where it matched
     work ◆ · 2h ago · ~/repos/climate-pilot
 
+With the preview hidden (ctrl+e) rows take the full width in two lines: the headline, then `work ◆ · 2h · climate-pilot` (folder = last path element, `tmp` for temp dirs) followed by the match.
+
 - **Headline:** your `/rename` title if set; else claude-mem's latest request (first clause), since Claude's own ai-title is written from the opening prompts and goes stale in long or `/clear`-reused sessions; else that ai-title. The preview shows the ai-title as `started as:` when they differ.
 - **Second line:** with no query, the latest activity (`↳` newest claude-mem observation, or the last prompt with some substance). With a query, the best place it matched, in the exchange that ranked it: field (`title`, `prompt 7`, `reply 7`, `tool 7`, `mem request`, `mem bugfix`, `mem fact`, `dir`, …) and a snippet with the matched words highlighted, prefix and typo matches included. `≈ exchange 7` means no shared words; it was found by meaning, and that exchange is the closest.
-- **Preview:** a `Why it matched` section lists up to 8 places, best first (more query words, then heavier fields), with how many of the query's words were found. Below it, **Exchange N** shows the exchange that matched: your prompt, the matching files/commands Claude used (`ran`), and Claude's reply around the densest cluster of matched words.
+- **Preview** (ctrl+e hides it): a `Why it matched` section lists up to 8 places, best first (more query words, then heavier fields), with how many of the query's words were found. Below it, **Exchange N** shows the exchange that matched: your prompt, the matching files/commands Claude used (`ran`), and Claude's reply around the densest cluster of matched words.
 
 ### Where the session opens (`-open`)
 
