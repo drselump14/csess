@@ -60,6 +60,10 @@ func TestLoadOpencodeSessions(t *testing.T) {
 }
 
 func TestOpencodeResumeCmd(t *testing.T) {
+	// Use the built-in registry: the local agents.json may exclude opencode.
+	saved := agents
+	agents = builtinAgents()
+	defer func() { agents = saved }()
 	s := &Session{ID: "ses_x", Profile: "opencode"}
 	_, argv, _ := resumeCmd(s)
 	if len(argv) != 3 || argv[0] != "opencode" || argv[1] != "--session" || argv[2] != "ses_x" {
