@@ -108,6 +108,7 @@ BM25 runs over **passages**, not whole sessions: per session one unit for its ti
 **Perfect hits** come first: rows where the name, the folder and one exchange together hold **every** query word, so `csess topics bazzite` finds the exchange about topics and bazzite in the `csess` folder. Among them, the order is **name, then folder, then content**: more query words in the name first (the row's title, a topic's title, the `/rename` or ai-title), then more in the folder (the dir's last two parts, e.g. `my-project/csess`), then keyword score, which meaning only nudges (as mailsync learned, meaning mustn't bury an exact hit). Partial matches and meaning-only matches follow, fused as below.
 
 - Words don't all have to match: sessions matching more of them rank higher; at least half must match.
+- **Quotes** match exactly: `"auth"` finds the word `auth` (also in `auth_token`) but not `authentication`, and `"--num 3000"` finds that text, punctuation included. Every quoted part is required; case and line breaks don't matter; there is no prefix, typo or meaning-only matching for it. Mix with loose words: `"oauth redirect" terraform last week`. Time words and filler words inside quotes are plain text. Until the closing quote is typed, the words match loosely.
 - Prefixes match (`auth` → `authentication`); one typo is forgiven on words of 5+ letters (`terrafrom`).
 - Japanese/Chinese/Korean text is matched by character pairs, so `認証` finds `認証エラー`.
 - Filler words (`where did I … the …`) are ignored.

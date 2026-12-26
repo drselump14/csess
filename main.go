@@ -154,7 +154,7 @@ type model struct {
 
 func newModel(all []*Session, profiles []Profile, engine *Engine, sem *Semantic) model {
 	ti := textinput.New()
-	ti.Placeholder = "search titles, prompts, dirs…"
+	ti.Placeholder = `search titles, prompts, dirs…  "exact text"`
 	ti.Prompt = "❯ "
 	ti.PromptStyle = sSelTitle
 	ti.Focus()

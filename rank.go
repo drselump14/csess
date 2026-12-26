@@ -30,6 +30,8 @@ type Engine struct {
 	post  map[string][]posting // term → units
 	vocab []string             // sorted, for prefix and typo expansion
 
+	phrases map[string][]posting // quoted text → units, as looked up so far
+
 	lastTurn map[Row]int // Rows' best exchange per row (1-based, 0 = meta)
 	perfect  int         // how many of Rows' last result lead as perfect hits
 }
@@ -299,11 +301,15 @@ func (e *Engine) Hybrid(query string, now time.Time, sem *Semantic) (out []*Sess
 //     reciprocal rank fusion of the keyword and meaning rankings.
 //
 // A session's title and notes (its meta unit) count toward its best topic.
+// Quoted text in the query must occur in a row as typed (see phrase); rows
+// found only by meaning are then left out.
+//
 // An empty query (after time words) lists whole sessions in their order.
 // Rows found only by meaning are also returned in byMeaning.
 func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, byMeaning map[Row]bool) {
 	e.lastTurn, e.perfect = map[Row]int{}, 0
-	terms, from, to := parseQuery(query, now)
+	quoted, unquoted := splitPhrases(query)
+	words, from, to := parseQuery(unquoted, now)
 	inRange := func(s *Session) bool {
 		if from.IsZero() {
 			return true
@@ -314,7 +320,7 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 		}
 		return !start.After(to) && !s.Updated.Before(from)
 	}
-	if len(terms) == 0 {
+	if len(quoted)+len(words) == 0 {
 		for _, s := range e.docs {
 			if inRange(s) {
 				out = append(out, Row{s, -1})
@@ -322,9 +328,15 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 		}
 		return out, nil
 	}
-	if len(terms) > 64 {
-		terms = terms[:64]
+	// quoted text first, so the cap never drops a requirement for a word
+	quoted = quoted[:min(len(quoted), 64)]
+	words = words[:min(len(words), 64-len(quoted))]
+	must := uint64(1)<<len(quoted) - 1
+	var terms []string
+	for _, p := range quoted {
+		terms = append(terms, p.text)
 	}
+	terms = append(terms, words...)
 
 	n := float64(len(e.units))
 	idf := func(df int) float64 { return math.Log(1 + (n-float64(df)+0.5)/(float64(df)+0.5)) }
@@ -336,6 +348,15 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 	exps := make([]map[string]float64, len(terms))
 	for qi, qt := range terms {
 		best := map[int]float64{} // best expansion per unit, so variants don't stack
+		if qi < len(quoted) {
+			ps := e.phrasePostings(quoted[qi])
+			w := idf(len(ps))
+			for _, p := range ps {
+				uScore[p.doc] += w * bm(p)
+				uHit[p.doc] |= 1 << qi
+			}
+			continue
+		}
 		exps[qi] = e.expand(qt)
 		for term, f := range exps[qi] {
 			ps := e.post[term]
@@ -351,7 +372,7 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 			uHit[u] |= 1 << qi
 		}
 	}
-	e.pairBonus(terms, uScore, func(t string) float64 { return idf(len(e.post[t])) })
+	e.pairBonus(words, uScore, func(t string) float64 { return idf(len(e.post[t])) })
 
 	type agg struct {
 		best, sum float64
@@ -419,10 +440,15 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 	// exchange about topics and bazzite in the csess folder
 	all := uint64(1)<<len(terms) - 1
 	bitsOf := func(text string) (b uint64) {
+		for i, p := range quoted {
+			if len(p.find(text)) > 0 {
+				b |= 1 << i
+			}
+		}
 		scanTokens(text, func(tok []byte, _, _ int) {
 			t := string(tok)
 			for i, qt := range terms {
-				if b>>i&1 == 0 {
+				if i >= len(quoted) && b>>i&1 == 0 {
 					if _, ok := exps[i][t]; ok || t == qt || len(qt) >= 3 && strings.HasPrefix(t, qt) {
 						b |= 1 << i
 					}
@@ -474,7 +500,8 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 	var rs []ranked
 	for r, a := range rowAgg {
 		f := fh[r]
-		if bits.OnesCount64(a.hit|f.name|f.dir) < need || !inRange(r.S) {
+		held := a.hit | f.name | f.dir
+		if held&must != must || bits.OnesCount64(held) < need || !inRange(r.S) {
 			continue
 		}
 		full := a.full || f.name|f.dir == all
@@ -579,7 +606,7 @@ func (e *Engine) Rows(query string, now time.Time, sem *Semantic) (out []Row, by
 		inExact[r.r] = true
 	}
 	byMeaning = map[Row]bool{}
-	if len(sims) > 0 {
+	if len(sims) > 0 && must == 0 {
 		floor := max(float32(semMin), sims[0].cos-semBand)
 		for _, x := range sims {
 			if x.cos < floor || len(byMeaning) == semExtras {

@@ -66,21 +66,22 @@ type Hit struct {
 
 // Explainer finds why sessions match one query, caching per session.
 type Explainer struct {
-	exp   []map[string]float64 // per query term: indexed token → factor
-	cache map[*Session][]Hit
+	quoted []phrase             // the query's first terms
+	exp    []map[string]float64 // per word after them: indexed token → factor
+	cache  map[*Session][]Hit
 }
 
 // Explainer for query (nil when it has no search terms).
 func (e *Engine) Explainer(query string) *Explainer {
-	terms, _, _ := parseQuery(query, time.Now())
-	if len(terms) == 0 {
+	quoted, unquoted := splitPhrases(query)
+	words, _, _ := parseQuery(unquoted, time.Now())
+	if len(quoted)+len(words) == 0 {
 		return nil
 	}
-	if len(terms) > 64 {
-		terms = terms[:64]
-	}
-	x := &Explainer{cache: map[*Session][]Hit{}}
-	for _, t := range terms {
+	quoted = quoted[:min(len(quoted), 64)]
+	words = words[:min(len(words), 64-len(quoted))]
+	x := &Explainer{quoted: quoted, cache: map[*Session][]Hit{}}
+	for _, t := range words {
 		x.exp = append(x.exp, e.expand(t))
 	}
 	return x
@@ -92,7 +93,7 @@ func (x *Explainer) Terms(hs []Hit) (matched, total int) {
 	for _, h := range hs {
 		all |= h.terms
 	}
-	return bits.OnesCount64(all), len(x.exp)
+	return bits.OnesCount64(all), len(x.quoted) + len(x.exp)
 }
 
 // Hits returns where s matches, best first: fields matching more query
@@ -157,17 +158,32 @@ func (x *Explainer) Match(text string) (h Hit, ok bool) {
 	if x == nil || h.Text == "" {
 		return h, false
 	}
+	type span struct{ a, b, q int }
+	var spans []span
+	hit := func(a, b, q int, f float64) {
+		spans = append(spans, span{a, b, q})
+		if h.terms&(1<<q) == 0 {
+			h.score += f
+		}
+		h.terms |= 1 << q
+	}
+	for qi, p := range x.quoted {
+		for _, m := range p.find(h.Text) {
+			a := utf8.RuneCountInString(h.Text[:m[0]])
+			hit(a, a+utf8.RuneCountInString(h.Text[m[0]:m[1]]), qi, 1)
+		}
+	}
 	for _, tk := range tokenSpans(h.Text) {
-		for qi, ex := range x.exp {
+		for i, ex := range x.exp {
 			if f, ok := ex[tk.t]; ok {
-				h.Spans = append(h.Spans, [2]int{tk.a, tk.b})
-				h.spanQ = append(h.spanQ, qi)
-				if h.terms&(1<<qi) == 0 {
-					h.score += f
-				}
-				h.terms |= 1 << qi
+				hit(tk.a, tk.b, len(x.quoted)+i, f)
 			}
 		}
+	}
+	sort.SliceStable(spans, func(i, j int) bool { return spans[i].a < spans[j].a }) // densest wants text order
+	for _, sp := range spans {
+		h.Spans = append(h.Spans, [2]int{sp.a, sp.b})
+		h.spanQ = append(h.spanQ, sp.q)
 	}
 	return h, h.terms != 0
 }
