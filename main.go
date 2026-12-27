@@ -142,6 +142,7 @@ type model struct {
 	pinsOff       bool            // ctrl+g: pinned sessions don't float to the top
 	showPreview   bool            // ctrl+e: the preview pane (off: rows take the full width)
 	rename        textinput.Model // the title editor
+	mouse         mouseState
 
 	// background loading (Init): uteke memory, then embeddings
 	utekeCfg    UtekeConfig
@@ -543,14 +544,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.chosen, m.fresh = m.shown[m.cursor].S, true
 			return m, tea.Quit
 		case "enter":
-			if len(m.shown) > 0 {
-				m.pickingAgent = true
-				m.agentPick = m.lastAgent
-				if i := sessionAgent(m.shown[m.cursor].S); i >= 0 {
-					m.agentPick = i
-				}
-				m.agentMark = m.agentPick
-			}
+			m.openAgentPicker()
 			return m, nil
 		case "up", "ctrl+p", "ctrl+k":
 			m.move(-1)
@@ -598,12 +592,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	case tea.MouseMsg:
-		if !m.previewVisible() {
-			return m, nil
-		}
-		var cmd tea.Cmd
-		m.vp, cmd = m.vp.Update(msg)
-		return m, cmd
+		return m.updateMouse(msg)
 	}
 	before := m.input.Value()
 	var cmd tea.Cmd
@@ -631,37 +620,29 @@ func (m model) updateSort(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "down", "ctrl+n", "ctrl+j", "j":
 		m.sortPick = (m.sortPick + 1) % len(sortModes)
 	case "enter":
-		m.sorting, m.sortBy = false, m.sortPick
-		m.cursor, m.offset = 0, 0
-		m.refilter()
+		m.applySort(m.sortPick)
 	default:
 		if k := msg.String(); len(k) == 1 && k[0] >= '1' && int(k[0]-'1') < len(sortModes) {
-			m.sorting, m.sortBy = false, int(k[0]-'1')
-			m.cursor, m.offset = 0, 0
-			m.refilter()
+			m.applySort(int(k[0] - '1'))
 		}
 	}
 	return m, nil
 }
 
+func (m *model) applySort(i int) {
+	m.sorting, m.sortBy = false, i
+	m.cursor, m.offset = 0, 0
+	m.refilter()
+}
+
 // sortView is the sort picker box.
 func (m model) sortView() string {
-	lines := []string{sSelTitle.Render("Sort by"), ""}
+	var options []string
 	for i, sm := range sortModes {
-		mark := "  "
-		if i == m.sortBy {
-			mark = "• "
-		}
-		line := fmt.Sprintf("%s%d  %s", mark, i+1, sm.name)
-		if i == m.sortPick {
-			lines = append(lines, sBar.Render("▌")+sSelTitle.Render(line))
-		} else {
-			lines = append(lines, " "+line)
-		}
+		options = append(options, fmt.Sprintf("%d  %s", i+1, sm.name))
 	}
-	lines = append(lines, "", sMuted.Render("↑↓ move · enter/1-"+fmt.Sprint(len(sortModes))+" pick · esc cancel"))
-	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("8")).
-		Padding(0, 2).Render(strings.Join(lines, "\n"))
+	return m.pickerBox("Sort by", options, m.sortBy, m.sortPick,
+		fmt.Sprintf("↑↓ move · enter/1-%d pick · esc cancel", len(sortModes)))
 }
 
 func (m model) updateRename(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -774,9 +755,9 @@ func (m model) View() string {
 		body = lipgloss.JoinHorizontal(lipgloss.Top, list, " ", sep, " ", m.vp.View())
 	}
 	if m.sorting {
-		body = lipgloss.Place(m.w, m.bodyHeight(), lipgloss.Center, lipgloss.Center, m.sortView())
+		body = m.placePicker(m.sortView())
 	} else if m.pickingAgent {
-		body = lipgloss.Place(m.w, m.bodyHeight(), lipgloss.Center, lipgloss.Center, m.agentView())
+		body = m.placePicker(m.agentView())
 	}
 
 	pv := "^e preview"

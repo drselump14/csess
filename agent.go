@@ -5,9 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 type agentChoice struct {
@@ -103,23 +103,27 @@ func (m model) confirmAgent(idx int) (tea.Model, tea.Cmd) {
 	return m, tea.Quit
 }
 
-func (m model) agentView() string {
-	lines := []string{sSelTitle.Render("Open with agent"), ""}
-	for i, a := range agentChoices {
-		mark := "  "
-		if i == m.agentMark {
-			mark = "• "
-		}
-		line := fmt.Sprintf("%s%d  %-8s %s", mark, i+1, a.id, a.name)
-		if i == m.agentPick {
-			lines = append(lines, sBar.Render("▌")+sSelTitle.Render(line))
-		} else {
-			lines = append(lines, " "+line)
-		}
+// openAgentPicker asks which agent opens the selected session.
+func (m *model) openAgentPicker() {
+	if len(m.shown) == 0 {
+		return
 	}
-	lines = append(lines, "", sMuted.Render(fmt.Sprintf("↑↓ move · enter/1-%d pick · esc cancel", len(agentChoices))))
-	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("8")).
-		Padding(0, 2).Render(strings.Join(lines, "\n"))
+	m.pickingAgent = true
+	m.mouse.openedAt = time.Now()
+	m.agentPick = m.lastAgent
+	if i := sessionAgent(m.shown[m.cursor].S); i >= 0 {
+		m.agentPick = i
+	}
+	m.agentMark = m.agentPick
+}
+
+func (m model) agentView() string {
+	var options []string
+	for i, a := range agentChoices {
+		options = append(options, fmt.Sprintf("%d  %-8s %s", i+1, a.id, a.name))
+	}
+	return m.pickerBox("Open with agent", options, m.agentMark, m.agentPick,
+		fmt.Sprintf("↑↓ move · enter/1-%d pick · esc cancel", len(agentChoices)))
 }
 
 // sessionCmdForAgent builds (bin, argv, env) for opening s with agent ("cwk", "cpr", "agy", or "" for default).

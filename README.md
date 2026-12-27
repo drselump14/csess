@@ -33,7 +33,10 @@ Agents and profiles come from `~/.config/agents.json`, with `~/.config/csess/age
 | ↑ ↓ / ctrl+p ctrl+n | move |
 | tab / shift+tab | cycle filter: all → 📌 pinned → work → personal |
 | ctrl+e | show / hide the preview pane (shown by default). Hidden, rows take the full width: account and title, then age · folder and the match. Only drawn on terminals 110+ columns wide (`end` still jumps to the end of the search) |
-| ctrl+d / ctrl+u, mouse wheel | scroll preview (when shown) |
+| ctrl+d / ctrl+u | scroll preview (when shown) |
+| mouse wheel | scroll the list, or the preview when the pointer is over it |
+| click a session | open it, like enter. With the preview shown, the first click selects and the next opens |
+| click in a picker | choose that option; outside the box cancels |
 | enter | `cd <session cwd>` and `exec claude --resume <id>` with that profile's `CLAUDE_CONFIG_DIR` |
 | ctrl+o | new session from the claude-mem summary (◆ sessions only), see below |
 | ctrl+t | pin / unpin the selected session |
